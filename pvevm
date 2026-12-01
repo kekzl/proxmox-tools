@@ -957,13 +957,19 @@ def check_vm(ctx, vm, args):
         text = "boot order '" + ";".join(order) + "'" if "order" in prop(c.get("boot"), "legacy") else (
             f"legacy boot '{prop(c.get('boot'), 'legacy').get('legacy', 'cdn')}', bootdisk "
             f"'{c.get('bootdisk', '-')}'")
+        # pvesh proxies to the VM's node, qm set only works there; QEMU reads the order only at its start
+        fix = (f"fix from any node: pvesh set /nodes/{vm.node}/qemu/{vm.vmid}/config --boot "
+               f"'order={';'.join([disks[0]] + present)}', effective at the next QEMU start (qm reboot or "
+               f"stop/start), not at a guest reboot")
+        running = "; running: QEMU started with this order, check the console for a boot loop; " \
+            if vm.status == "running" else "; "
         if not listed_disks and present:
             add("ERROR", "boot", f"{text} lists no disk ({', '.join(disks)}): firmware tries only "
-                                 f"{', '.join(present)}, then 'No bootable device' and a reset every second; "
-                                 f"'qm set {vm.vmid} --boot order={disks[0]}'")
+                                 f"{', '.join(present)}, then 'No bootable device' and a reset every second"
+                                 f"{running}{fix}")
         elif not listed_disks:
-            add("WARN", "boot", f"{text} names no existing device: firmware falls back to its default order; "
-                                f"'qm set {vm.vmid} --boot order={disks[0]}'")
+            add("WARN", "boot", f"{text} names no existing device: firmware falls back to its default order"
+                                f"{running}{fix}")
         elif missing:
             add("INFO", "boot", f"{text} names missing device(s): {', '.join(missing)}")
         for d in present[:present.index(listed_disks[0])] if listed_disks else []:
@@ -979,12 +985,17 @@ def check_vm(ctx, vm, args):
     if bios != "ovmf" and "efidisk0" in c:
         add("WARN", "firmware", "efidisk0 present but bios is SeaBIOS: an OS installed in UEFI mode does not boot "
                                 "(bios switched?)")
-    if ostype == "win11":
+    # ostype win11 also covers Server 2022/2025, which need neither TPM nor UEFI: WARN only for a known client
+    pretty = str((vm.osinfo or {}).get("pretty-name") or (vm.osinfo or {}).get("name") or "")
+    client = "Windows 11" in pretty and "Server" not in pretty
+    if ostype == "win11" and "Server" not in pretty:
+        sev = "WARN" if client else "INFO"
+        guest = pretty if client else "ostype win11 (Windows 11/2022/2025)"
         if bios != "ovmf":
-            add("WARN", "firmware", "ostype win11 on SeaBIOS: Windows 11 needs OVMF, efidisk0 and tpmstate0")
+            add(sev, "firmware", f"{guest} on SeaBIOS: Windows 11 clients need OVMF, efidisk0 and tpmstate0")
         if "tpmstate0" not in c:
-            add("WARN", "firmware", "ostype win11 without tpmstate0: no TPM, BitLocker asks for the recovery key, "
-                                    "feature updates refuse")
+            add(sev, "firmware", f"{guest} without tpmstate0: a Windows 11 client has no TPM, BitLocker asks for "
+                                 f"the recovery key, feature updates refuse")
 
     # cpu, machine
     cpu = cpu_type(c)
@@ -1061,8 +1072,10 @@ def check_vm(ctx, vm, args):
 
     # guest OS vs ostype, agent
     if vm.agent_error:
+        stuck = ("; the OS may not have booted (recovery/WinRE, bluescreen loop): check the console" if windows
+                 else "; the OS may not have booted: check the console")
         add("WARN", "agent", f"guest agent enabled but not responding: backup fs-freeze waits for its timeout, "
-                             f"shutdown falls back to ACPI ({short(vm.agent_error, 60)})")
+                             f"shutdown falls back to ACPI{stuck} ({short(vm.agent_error, 60)})")
     elif vm.osinfo:
         pretty = str(vm.osinfo.get("pretty-name") or vm.osinfo.get("name") or vm.osinfo.get("id") or "?")
         guest_win = str(vm.osinfo.get("id") or "") == "mswindows" or "windows" in pretty.lower()
