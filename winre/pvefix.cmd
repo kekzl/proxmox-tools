@@ -4,7 +4,7 @@ rem Copyright (C) 2026 Raphael Friedmann
 rem pvefix.cmd - WinRE helper for Windows VMs on Proxmox VE with virtio-scsi disks.
 rem Usage: pvefix [diag|debug|undo|driver]   (default diag)
 rem   diag    read only: boot entry, crash dumps, vioscsi driver, recent packages, boot log
-rem   debug   no automatic repair, keep bluescreens on screen, boot log on
+rem   debug   no automatic repair, keep bluescreens on screen, boot log on, clear the BCD bad memory list
 rem   undo    revert debug
 rem   driver  add vioscsi to the installed Windows: dism, copy vioscsi.sys, boot-start service
 rem Every mode loads vioscsi into WinRE, brings disks online and finds the Windows volume.
@@ -12,7 +12,7 @@ rem WinRE has no findstr, find or more: cmd builtins, diskpart, bcdedit, reg and
 
 rem Drive letters: automount is off before the driver loads, so the existing CD letters never move.
 rem Volumes without a letter get P..V, the Windows volume gets W.
-echo pvefix v7, running from %~f0
+echo pvefix v8, running from %~f0
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=diag"
@@ -88,6 +88,11 @@ if /i not "%WIN%"=="W:" if not exist W:\ (
   if exist "W:\Windows\System32\config\SYSTEM" set "WIN=W:"
 )
 echo windows: %WIN%
+rem BCD store of the disk: its EFI partition got a letter from P..V above; CDs (install ISO) are never searched
+set "STORE="
+for %%L in (P Q R S T U V) do if not defined STORE if exist "%%L:\EFI\Microsoft\Boot\BCD" set "STORE=%%L:\EFI\Microsoft\Boot\BCD"
+if defined STORE (set "BCD=bcdedit /store %STORE%") else set "BCD=bcdedit"
+if defined STORE (echo bcd store: %STORE%) else echo bcd store: system store
 
 if /i "%MODE%"=="diag" goto :diag
 if /i "%MODE%"=="debug" goto :debug
@@ -105,17 +110,20 @@ echo report also in %WIN%\pvefix-report.txt
 goto :end
 
 :debug
-bcdedit /set {default} recoveryenabled no
-bcdedit /set {default} bootstatuspolicy ignoreallfailures
-bcdedit /set {default} bootlog yes
+echo bad memory list before:
+%BCD% /enum {badmemory}
+%BCD% /deletevalue {badmemory} badmemorylist >nul 2>&1
+%BCD% /set {default} recoveryenabled no
+%BCD% /set {default} bootstatuspolicy ignoreallfailures
+%BCD% /set {default} bootlog yes
 call :autoreboot 0
 echo debug on: run  wpeutil reboot  and watch the console. Revert later with  pvefix undo
 goto :end
 
 :undo
-bcdedit /set {default} recoveryenabled yes
-bcdedit /deletevalue {default} bootstatuspolicy
-bcdedit /set {default} bootlog no
+%BCD% /set {default} recoveryenabled yes
+%BCD% /deletevalue {default} bootstatuspolicy
+%BCD% /set {default} bootlog no
 call :autoreboot 1
 echo debug settings reverted
 goto :end
@@ -174,7 +182,9 @@ exit /b 0
 :report
 echo === pvefix diag, Windows on %WIN%
 echo === boot entry
-bcdedit /enum {default}
+%BCD% /enum {default}
+echo === bad memory list (BCD), 0xc0000017 when WinRE cannot get its ramdisk
+%BCD% /enum {badmemory}
 echo === crash dumps
 if exist "%WIN%\Windows\Minidump\*.dmp" (dir /o-d "%WIN%\Windows\Minidump\*.dmp") else echo no minidumps
 if exist "%WIN%\Windows\MEMORY.DMP" (dir "%WIN%\Windows\MEMORY.DMP") else echo no MEMORY.DMP
