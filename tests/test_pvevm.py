@@ -145,8 +145,8 @@ class ParseTests(unittest.TestCase):
         class Args:
             tasks_since = 0
 
-        def boot(conf):
-            vm = V.Vm(1, "n", conf=conf)
+        def boot(conf, status=""):
+            vm = V.Vm(1, "n", status=status, conf=conf)
             ctx = V.Ctx(nodes={"n": {"status": "online"}})
             return [(f.severity, f.detail.split(":")[0]) for f in V.check_vm(ctx, vm, Args) if f.check == "boot"]
 
@@ -159,6 +159,11 @@ class ParseTests(unittest.TestCase):
                          [("WARN", "boot order 'scsi0' names no existing device")])
         self.assertEqual(boot({"virtio0": "x", "ide2": cd, "boot": "cdn", "bootdisk": "scsi0"}),
                          [("ERROR", "legacy boot 'cdn', bootdisk 'scsi0' lists no disk (virtio0)")])
+        vm = V.Vm(184, "pve3", status="running", conf={"scsi0": "x", "net0": "virtio=AA:BB:CC:DD:EE:FF",
+                                                         "boot": "cdn"})
+        detail = V.check_vm(V.Ctx(nodes={"pve3": {"status": "online"}}), vm, Args)[0].detail
+        self.assertIn("running: QEMU started with this order, check the console", detail)
+        self.assertIn("pvesh set /nodes/pve3/qemu/184/config --boot 'order=scsi0;net0'", detail)
         self.assertEqual([s for s, _ in boot({"scsi0": "x", "ide2": "nfs:iso/a.iso,media=cdrom",
                                               "boot": "order=ide2;scsi0;net0"})], ["INFO", "INFO"])
 
@@ -204,7 +209,7 @@ class EndToEnd(StateCase):
         self.assertEqual(data["summary"]["config_source"], "files")
         self.assertEqual(data["summary"]["vms"], 8)
         self.assertEqual(got, sorted([
-            ("ERROR", 101, "boot"), ("WARN", 101, "firmware"), ("WARN", 101, "firmware"), ("WARN", 101, "firmware"),
+            ("ERROR", 101, "boot"), ("WARN", 101, "firmware"), ("INFO", 101, "firmware"), ("INFO", 101, "firmware"),
             ("WARN", 101, "cpu"), ("ERROR", 101, "machine"), ("ERROR", 101, "task"),
             ("ERROR", 102, "state"), ("WARN", 102, "firmware"), ("ERROR", 102, "disk"), ("ERROR", 102, "memory"),
             ("WARN", 102, "ostype"), ("INFO", 102, "watchdog"),
@@ -217,7 +222,8 @@ class EndToEnd(StateCase):
             ("WARN", 0, "storage"), ("WARN", 0, "storage"), ("WARN", 0, "memory"), ("WARN", 0, "log"),
         ]))
         self.assertIn("boot order 'scsi0;ide2' lists no disk (virtio0)", self.detail(data, 101, "boot"))
-        self.assertIn("--boot order=virtio0", self.detail(data, 101, "boot"))
+        self.assertIn("pvesh set /nodes/pve1/qemu/101/config --boot 'order=virtio0;ide2'", self.detail(data, 101, "boot"))
+        self.assertNotIn("running:", self.detail(data, 101, "boot"))
         self.assertIn("newer than QEMU on pve1 supports (max q35 8.1)", self.detail(data, 101, "machine"))
         self.assertIn("qmstart failed 1x in 7d", self.detail(data, 101, "task"))
         self.assertIn("| fake task log", self.detail(data, 101, "task"))
@@ -244,7 +250,7 @@ class EndToEnd(StateCase):
         self.assertFalse([c for c in self.calls("get") if c[1].endswith("/journal")])
         _, data, got = self.findings("--node", "pve1", "--templates", "--skip", "log", "--skip", "storage")
         self.assertEqual({v for _, v, _ in got}, {101, 104, 107})
-        self.assertIn(("WARN", 107, "firmware"), got)
+        self.assertIn(("INFO", 107, "firmware"), got)
         self.assertFalse([c for c in self.calls("get") if "/agent/" in c[1] and "/102/" in c[1]])
 
     def test_clean_vm_and_offline_node(self):
@@ -253,6 +259,19 @@ class EndToEnd(StateCase):
         rc, data, got = self.findings("108", "--skip", "storage", "--log-since", "0")
         self.assertEqual(got, [("INFO", 108, "state")])
         self.assertFalse([c for c in self.calls("get") if "/108/" in c[1]])
+
+    def test_win11_client_vs_server(self):
+        confs = dict(CONFS)
+        confs[("pve1", 100)] = {k: v for k, v in CONFS[("pve1", 100)].items() if k != "tpmstate0"}
+        write_confs(self.pve, confs)
+        _, data, got = self.findings("100", "--skip", "storage", "--log-since", "0")
+        self.assertEqual(got, [("WARN", 100, "firmware")])
+        self.assertIn("Windows 11 Pro without tpmstate0", self.detail(data, 100, "firmware"))
+        st = fixture()
+        st["node_api"]["pve1"]["qemu/100/agent/get-osinfo"]["result"]["pretty-name"] = "Windows Server 2022 Standard"
+        self.write(st)
+        _, _, got = self.findings("100", "--skip", "storage", "--log-since", "0")
+        self.assertEqual(got, [])
 
     def test_api_config_source(self):
         st = fixture()

@@ -258,9 +258,10 @@ Audits QEMU VMs for causes of failed boots and unplanned restarts. Config checks
 
 | Check | Finding | Severity |
 |---|---|---|
-| `boot` | boot order lists no existing disk while a CD/NIC is listed: `-boot strict=on` never tries the disk, SeaBIOS resets every second | ERROR |
+| `boot` | boot order lists no existing disk while a CD/NIC is listed (e.g. `boot: cdn` without `bootdisk`): `-boot strict=on` never tries the disk, SeaBIOS resets every second; hint: `pvesh set` command for the VM's node, effective at the next QEMU start | ERROR |
 | `boot` | boot order names only missing devices / some missing devices / ISO boots before the disk | WARN / INFO / INFO |
-| `firmware` | OVMF without `efidisk0` (boot entries lost each start); `efidisk0` with SeaBIOS (bios switched); `win11` without OVMF or `tpmstate0` | WARN |
+| `firmware` | OVMF without `efidisk0` (boot entries lost each start); `efidisk0` with SeaBIOS (bios switched) | WARN |
+| `firmware` | `win11` without OVMF or `tpmstate0`: agent reports a Windows 11 client / agent unknown (ostype win11 also covers Server 2022/2025) / Server | WARN / INFO / none |
 | `cpu` | custom CPU model unknown on the node | ERROR |
 | `cpu` | `win11` on `kvm64` and other CPUs without SSE4.2/POPCNT (24H2, Server 2025 do not boot); `host` with different host CPUs in the cluster (live migration crashes) | WARN |
 | `machine` | pinned machine version not supported by the node's QEMU | ERROR |
