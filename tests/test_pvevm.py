@@ -236,6 +236,7 @@ class EndToEnd(StateCase):
         self.assertIn("named for VM 745", self.detail(data, 744, "owner"))
         self.assertIn("MAC BC:24:11:00:00:05 also on VM 745", self.detail(data, 744, "duplicate"))
         self.assertIn("QEMU killed by the OOM killer", self.detail(data, 746, "log"))
+        self.assertIn("the OS may not have booted: check the console", self.detail(data, 745, "agent"))
         node_level = self.detail(data, 0, "storage") + self.detail(data, 0, "log") + self.detail(data, 0, "memory")
         self.assertIn("mounted 'soft'", node_level)
         self.assertIn("storage 'nfs' 90% used", node_level)

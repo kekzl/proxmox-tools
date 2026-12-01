@@ -1072,8 +1072,10 @@ def check_vm(ctx, vm, args):
 
     # guest OS vs ostype, agent
     if vm.agent_error:
+        stuck = ("; the OS may not have booted (recovery/WinRE, bluescreen loop): check the console" if windows
+                 else "; the OS may not have booted: check the console")
         add("WARN", "agent", f"guest agent enabled but not responding: backup fs-freeze waits for its timeout, "
-                             f"shutdown falls back to ACPI ({short(vm.agent_error, 60)})")
+                             f"shutdown falls back to ACPI{stuck} ({short(vm.agent_error, 60)})")
     elif vm.osinfo:
         pretty = str(vm.osinfo.get("pretty-name") or vm.osinfo.get("name") or vm.osinfo.get("id") or "?")
         guest_win = str(vm.osinfo.get("id") or "") == "mswindows" or "windows" in pretty.lower()
