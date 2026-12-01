@@ -305,6 +305,23 @@ Audits QEMU VMs for causes of failed boots and unplanned restarts. Config checks
 | `--images` | pvesh backend only; `qemu-img info -U` (60 s timeout), `qemu-img check -U` on stopped VMs (600 s), never writes |
 | not detectable | guest-side causes (driver, filesystem, BSOD): `ostype`, `agent`, `log` and `image` point at them |
 
+## winre/pvefix.cmd
+
+WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: WinRE has no virtio driver and sees no disk. Loads `vioscsi` from the attached virtio-win ISO, brings disks online, finds the Windows volume.
+
+| Step | Command |
+|---|---|
+| ISO on the VM's node | `genisoimage -quiet -J -r -V PVEFIX -o "$(pvesm path ISO-STORAGE:iso/pvefix.iso)" pvefix.cmd` |
+| attach live (media change) | `qm set VMID --ide2 ISO-STORAGE:iso/pvefix.iso,media=cdrom`, virtio-win.iso on another CD drive |
+| in WinRE `cmd` | `D:\pvefix` (letter of the PVEFIX CD), arguments below |
+
+| Argument | Action |
+|---|---|
+| `diag` (default) | read only: boot entry, crash dumps, vioscsi in Windows, packages pending or installed since November, last 25 boot log lines; report also in `<windows volume>\pvefix-report.txt` |
+| `debug` | `recoveryenabled no`, `bootstatuspolicy ignoreallfailures`, `bootlog yes`, CrashControl `AutoReboot 0`: the next boot shows the real error |
+| `undo` | reverts `debug` |
+| `driver` | `dism /add-driver` vioscsi into the installed Windows |
+
 ## Development
 
 | Path | Purpose |
