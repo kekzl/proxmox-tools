@@ -8,6 +8,7 @@ rem   debug   no automatic repair, keep bluescreens on screen, boot log on
 rem   undo    revert debug
 rem   driver  add vioscsi from the virtio-win ISO to the installed Windows
 rem Every mode loads vioscsi into WinRE, brings disks online and finds the Windows volume.
+rem WinRE has no findstr, find or more: cmd builtins, diskpart, bcdedit, reg and dism only.
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=diag"
@@ -32,16 +33,26 @@ drvload "%INF%" >nul
 rem 2. disks online, every volume gets a letter (WinRE only, nothing is written to the disk)
 > "%DP%" echo san policy=onlineall
 >> "%DP%" echo rescan
-for /f "tokens=2" %%D in ('echo list disk ^| diskpart ^| findstr /r /c:"^  Disk [0-9]"') do (
-  >> "%DP%" echo select disk %%D
-  >> "%DP%" echo online disk noerr
-  >> "%DP%" echo attributes disk clear readonly noerr
+for /f "tokens=1,2" %%A in ('echo list disk ^| diskpart') do (
+  if /i "%%A"=="Disk" (
+    call :isnum "%%B"
+    if not errorlevel 1 (
+      >> "%DP%" echo select disk %%B
+      >> "%DP%" echo online disk noerr
+      >> "%DP%" echo attributes disk clear readonly noerr
+    )
+  )
 )
 diskpart /s "%DP%" >nul
 > "%DP%" echo rem assign
-for /f "tokens=2" %%N in ('echo list volume ^| diskpart ^| findstr /r /c:"^  Volume [0-9]"') do (
-  >> "%DP%" echo select volume %%N
-  >> "%DP%" echo assign noerr
+for /f "tokens=1,2" %%A in ('echo list volume ^| diskpart') do (
+  if /i "%%A"=="Volume" (
+    call :isnum "%%B"
+    if not errorlevel 1 (
+      >> "%DP%" echo select volume %%B
+      >> "%DP%" echo assign noerr
+    )
+  )
 )
 diskpart /s "%DP%" >nul
 
@@ -64,23 +75,10 @@ echo usage: pvefix [diag^|debug^|undo^|driver]
 goto :end
 
 :diag
-> "%REP%" (
-  echo === pvefix diag, Windows on %WIN%
-  echo === boot entry
-  bcdedit /enum {default}
-  echo === crash dumps
-  dir /o-d "%WIN%\Windows\Minidump" 2>&1 | findstr /r /c:"[0-9]/"
-  dir "%WIN%\Windows\MEMORY.DMP" 2>&1 | findstr /r /c:"[0-9]/"
-  echo === vioscsi in Windows
-  dir "%WIN%\Windows\System32\drivers\vioscsi.sys" 2>&1 | findstr /r /c:"[0-9]/"
-  dism /image:%WIN%\ /get-drivers /format:table | findstr /i "vioscsi viostor"
-  echo === packages: pending or installed since November
-  dism /image:%WIN%\ /get-packages /format:table | findstr /i /c:"Pending" /c:"11/" /c:"12/"
-  echo === boot log, last 25 lines
-  if exist "%WIN%\Windows\ntbtlog.txt" (call :tail "%WIN%\Windows\ntbtlog.txt" 25) else echo no ntbtlog.txt
-)
+echo collecting, dism takes a minute ...
+call :report > "%REP%" 2>&1
 copy /y "%REP%" "%WIN%\pvefix-report.txt" >nul
-type "%REP%" | more
+more < "%REP%" 2>nul || type "%REP%"
 echo report also in %WIN%\pvefix-report.txt
 goto :end
 
@@ -107,7 +105,7 @@ goto :end
 :autoreboot
 reg load HKLM\PVEFIX "%WIN%\Windows\System32\config\SYSTEM" >nul || (echo reg load failed & exit /b 1)
 set "CS=1"
-for /f "tokens=3" %%S in ('reg query HKLM\PVEFIX\Select /v Current ^| findstr /i "Current"') do set /a CS=%%S
+for /f "tokens=1,3" %%A in ('reg query HKLM\PVEFIX\Select /v Current') do if /i "%%A"=="Current" set /a CS=%%B
 set "CS=00!CS!"
 set "CS=!CS:~-3!"
 reg add "HKLM\PVEFIX\ControlSet!CS!\Control\CrashControl" /v AutoReboot /t REG_DWORD /d %1 /f >nul
@@ -115,12 +113,45 @@ echo AutoReboot=%1 in ControlSet!CS!
 reg unload HKLM\PVEFIX >nul
 exit /b 0
 
+:report
+echo === pvefix diag, Windows on %WIN%
+echo === boot entry
+bcdedit /enum {default}
+echo === crash dumps
+if exist "%WIN%\Windows\Minidump\*.dmp" (dir /o-d "%WIN%\Windows\Minidump\*.dmp") else echo no minidumps
+if exist "%WIN%\Windows\MEMORY.DMP" (dir "%WIN%\Windows\MEMORY.DMP") else echo no MEMORY.DMP
+echo === vioscsi in Windows
+if exist "%WIN%\Windows\System32\drivers\vioscsi.sys" (dir "%WIN%\Windows\System32\drivers\vioscsi.sys") else echo vioscsi.sys MISSING
+call :grep "dism /image:%WIN%\ /get-drivers /format:table" "vio" "Published Name"
+echo === packages: pending or installed in 2026
+call :grep "dism /image:%WIN%\ /get-packages /format:table" "Pending" "/2026"
+echo === boot log, last 25 lines
+if exist "%WIN%\Windows\ntbtlog.txt" (call :tail "%WIN%\Windows\ntbtlog.txt" 25) else echo no ntbtlog.txt
+exit /b 0
+
+rem errorlevel 0 if %1 is a non-empty string of digits
+:isnum
+if "%~1"=="" exit /b 1
+for /f "delims=0123456789" %%Z in ("%~1") do exit /b 1
+exit /b 0
+
+rem lines of command %1 that contain %2 or %3 (case-insensitive)
+:grep
+for /f "delims=" %%L in ('%~1') do (
+  set "LINE=%%L"
+  if not "!LINE:%~2=!"=="!LINE!" (echo %%L) else if not "!LINE:%~3=!"=="!LINE!" echo %%L
+)
+exit /b 0
+
+rem last %2 lines of file %1
 :tail
-set "N=0"
-for /f %%C in ('type "%~1" ^| find /c /v ""') do set "N=%%C"
-set /a S=N-%2
-if !S! lss 0 set "S=0"
-type "%~1" | more +!S!
+set /a N=0
+for /f "usebackq delims=" %%X in (`type "%~1"`) do set /a N+=1
+set /a S=N-%2, I=0
+for /f "usebackq delims=" %%X in (`type "%~1"`) do (
+  set /a I+=1
+  if !I! gtr !S! echo %%X
+)
 exit /b 0
 
 :end
