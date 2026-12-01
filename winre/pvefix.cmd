@@ -9,6 +9,12 @@ rem   undo    revert debug
 rem   driver  add vioscsi from the virtio-win ISO to the installed Windows
 rem Every mode loads vioscsi into WinRE, brings disks online and finds the Windows volume.
 rem WinRE has no findstr, find or more: cmd builtins, diskpart, bcdedit, reg and dism only.
+
+rem diskpart rescan can move CD drive letters away under a running batch: run from the RAM disk X:
+if /i "%~d0"=="X:" goto :start
+copy /y "%~f0" "X:\pvefix.cmd" >nul || goto :start
+X:\pvefix.cmd %*
+:start
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=diag"
@@ -30,7 +36,7 @@ if not defined INF (
 echo driver: %INF%
 drvload "%INF%" >nul
 
-rem 2. disks online, every volume gets a letter (WinRE only, nothing is written to the disk)
+rem 2. disks online, volumes without a letter get one (WinRE only, nothing is written to the disk)
 > "%DP%" echo san policy=onlineall
 >> "%DP%" echo rescan
 for /f "tokens=1,2" %%A in ('echo list disk ^| diskpart') do (
@@ -45,12 +51,17 @@ for /f "tokens=1,2" %%A in ('echo list disk ^| diskpart') do (
 )
 diskpart /s "%DP%" >nul
 > "%DP%" echo rem assign
-for /f "tokens=1,2" %%A in ('echo list volume ^| diskpart') do (
+rem third column is the letter if it is a single character, else label or file system
+for /f "tokens=1-3" %%A in ('echo list volume ^| diskpart') do (
   if /i "%%A"=="Volume" (
     call :isnum "%%B"
     if not errorlevel 1 (
-      >> "%DP%" echo select volume %%B
-      >> "%DP%" echo assign noerr
+      set "HASLTR="
+      for %%Z in (A B %LETTERS% X) do if /i "%%C"=="%%Z" set "HASLTR=1"
+      if not defined HASLTR (
+        >> "%DP%" echo select volume %%B
+        >> "%DP%" echo assign noerr
+      )
     )
   )
 )
