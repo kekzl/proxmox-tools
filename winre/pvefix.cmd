@@ -10,12 +10,9 @@ rem   driver  add vioscsi from the virtio-win ISO to the installed Windows
 rem Every mode loads vioscsi into WinRE, brings disks online and finds the Windows volume.
 rem WinRE has no findstr, find or more: cmd builtins, diskpart, bcdedit, reg and dism only.
 
-rem diskpart rescan can move CD drive letters away under a running batch: run from the RAM disk X:
-if /i "%~d0"=="X:" goto :start
-copy /y "%~f0" "X:\pvefix.cmd" >nul || goto :start
-X:\pvefix.cmd %*
-:start
-echo pvefix v4, running from %~f0
+rem Drive letters: automount is off before the driver loads, so the existing CD letters never move.
+rem Volumes without a letter get P..V, the Windows volume gets W.
+echo pvefix v6, running from %~f0
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=diag"
@@ -35,9 +32,11 @@ if not defined INF (
   goto :end
 )
 echo driver: %INF%
+> "%DP%" echo automount disable
+diskpart /s "%DP%" >nul
 drvload "%INF%" >nul
 
-rem 2. disks online, volumes without a letter get one (WinRE only, nothing is written to the disk)
+rem 2. disks online, volumes without a letter get P..V (WinRE only, nothing is written to the disk)
 > "%DP%" echo san policy=onlineall
 >> "%DP%" echo rescan
 for /f "tokens=1,2" %%A in ('echo list disk ^| diskpart') do (
@@ -52,17 +51,16 @@ for /f "tokens=1,2" %%A in ('echo list disk ^| diskpart') do (
 )
 diskpart /s "%DP%" >nul
 > "%DP%" echo rem assign
+set /a NI=0
 rem third column is the letter if it is a single character, else label or file system
+rem the n-th volume without a letter gets the n-th letter of P..V
 for /f "tokens=1-3" %%A in ('echo list volume ^| diskpart') do (
   if /i "%%A"=="Volume" (
     call :isnum "%%B"
     if not errorlevel 1 (
       set "HASLTR="
       for %%Z in (A B %LETTERS% X) do if /i "%%C"=="%%Z" set "HASLTR=1"
-      if not defined HASLTR (
-        >> "%DP%" echo select volume %%B
-        >> "%DP%" echo assign noerr
-      )
+      if not defined HASLTR call :assignnext %%B
     )
   )
 )
@@ -76,6 +74,18 @@ for %%L in (%LETTERS%) do (
 if not defined WIN (
   echo Windows volume not found: run  diskpart  then  list disk  and  list volume
   goto :end
+)
+rem fixed letter W: for the Windows volume, if W: is free
+if /i not "%WIN%"=="W:" if not exist W:\ (
+  > "%DP%" echo rem move to W
+  for /f "tokens=1-3" %%A in ('echo list volume ^| diskpart') do (
+    if /i "%%A"=="Volume" if /i "%%C:"=="%WIN%" (
+      >> "%DP%" echo select volume %%B
+      >> "%DP%" echo assign letter=W noerr
+    )
+  )
+  diskpart /s "%DP%" >nul
+  if exist "W:\Windows\System32\config\SYSTEM" set "WIN=W:"
 )
 echo windows: %WIN%
 
@@ -139,6 +149,15 @@ echo === packages: pending or installed in 2026
 call :grep "dism /image:%WIN%\ /get-packages /format:table" "Pending" "/2026"
 echo === boot log, last 25 lines
 if exist "%WIN%\Windows\ntbtlog.txt" (call :tail "%WIN%\Windows\ntbtlog.txt" 25) else echo no ntbtlog.txt
+exit /b 0
+
+rem diskpart lines for volume %1: the n-th call assigns the n-th letter of P..V
+:assignnext
+set /a NI+=1
+if %NI% gtr 7 exit /b 0
+for /f "tokens=%NI%" %%Z in ("P Q R S T U V") do set "NL=%%Z"
+>> "%DP%" echo select volume %1
+>> "%DP%" echo assign letter=%NL% noerr
 exit /b 0
 
 rem errorlevel 0 if %1 is a non-empty string of digits

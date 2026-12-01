@@ -307,7 +307,7 @@ Audits QEMU VMs for causes of failed boots and unplanned restarts. Config checks
 
 ## winre/pvefix.cmd
 
-WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: WinRE has no virtio driver and sees no disk. Loads `vioscsi` from the attached virtio-win ISO, brings disks online, finds the Windows volume.
+WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: WinRE has no virtio driver and sees no disk. Turns automount off, loads `vioscsi` from the attached virtio-win ISO, brings disks online, gives letterless volumes P..V and the Windows volume W:, so CD letters never move. Uses only cmd builtins, diskpart, bcdedit, reg and dism (WinRE has no findstr, find or more).
 
 | Step | Command |
 |---|---|
