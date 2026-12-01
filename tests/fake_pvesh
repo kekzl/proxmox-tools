@@ -93,7 +93,7 @@ def handle(st, method, path, params):
     simple = {"/cluster/resources": "resources", "/cluster/tasks": "tasks", "/cluster/status": "cluster_status",
               "/cluster/replication": "replication", "/cluster/backup": "backup_jobs",
               "/cluster/backup-info/not-backed-up": "not_backed_up", "/storage": "storage_cfg",
-              "/cluster/ceph/status": "ceph_status"}
+              "/cluster/ceph/status": "ceph_status", "/cluster/ha/status/current": "ha_status"}
     if method == "get" and path in simple:
         if path in st.get("errors", {}):
             return 2, st["errors"][path]
@@ -206,6 +206,8 @@ def handle(st, method, path, params):
     m = re.fullmatch(r"/nodes/([^/]+)/(qemu|lxc)/(\d+)/status/current", path)
     if m and method == "get":
         out = {"status": st.get("vm_status", {}).get(m.group(3), "running")}
+        if m.group(3) in st.get("qmp_status", {}):
+            out["qmpstatus"] = st["qmp_status"][m.group(3)]
         lock = st.get("locks", {}).get(m.group(3))
         if m.group(3) in st.get("conf_files", {}):
             lock = read_conf(st["conf_files"][m.group(3)])[""].get("lock")

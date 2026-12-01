@@ -9,11 +9,12 @@ Cluster-wide CLI tools for Proxmox VE. Each tool is one file, Python stdlib only
 | [`pvebackup`](#pvebackup) | backup audit: job coverage, age, PBS verification, failed jobs, storage usage |
 | [`pvenode`](#pvenode) | node audit: quorum, version drift, pending reboot, updates, certificates, ZFS, thin pools, SMART, clock skew, Ceph |
 | [`pverestore`](#pverestore) | restore a VM from a filer snapshot or image directory into a new VM, flat, with a dry run |
+| [`pvevm`](#pvevm) | VM audit for failed boots and unplanned restarts: boot order, firmware, CPU/machine, disks, storage reachability, HA, failed starts, OOM kills, NFS timeouts |
 
 ## Install
 
 ```sh
-scp pvesnap pvedisk pvebackup pvenode pverestore root@pve1:/usr/local/sbin/
+scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@pve1:/usr/local/sbin/
 ```
 
 | Backend | When | Config |
@@ -28,6 +29,7 @@ scp pvesnap pvedisk pvebackup pvenode pverestore root@pve1:/usr/local/sbin/
 | `pvebackup` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit` |
 | `pvenode` | `Sys.Audit`, `Datastore.Audit` (Ceph detection); an unreadable endpoint is a `fetch` WARN |
 | `pverestore` | root on a node, no API token |
+| `pvevm` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; journal: `Sys.Syslog`; guest agent: `VM.Monitor` (PVE 9: `VM.GuestAgent.Audit`); `--images`: root on a node |
 
 Common: `GUESTS` = `100`, `100,101`, `200-210`, `all`. `check` exits 1 on WARN/ERROR (`--fail-on warn|error|never`), `-q` hides INFO, `--json` for monitoring. Delete commands: `-n` dry run, `-y` no prompt, refused without `-y` on non-tty stdin, Ctrl-C finishes the running operation then stops. Exit codes: 0 ok, 1 findings/failures, 2 usage or fatal error.
 
@@ -244,6 +246,63 @@ Restores a VM from old disk images into a new VM: a filer snapshot (`.snapshot` 
 | `--skip-missing` | a disk without source keeps its current content and its chain files: mixed points in time, shown in the plan |
 | failure before the config write | VM unchanged, staging files removed |
 | failure during the renames | config is written, the `mv` commands for the disks not yet swapped are printed |
+
+## pvevm
+
+Audits QEMU VMs for causes of failed boots and unplanned restarts. Config checks use the config of the next start (`[PENDING]` applied). Read only.
+
+| Command | Purpose |
+|---|---|
+| `pvevm list [GUESTS]` | per VM: status, lock, ostype, bios, machine, CPU, first boot device, agent, disk storages |
+| `pvevm check [GUESTS]` | findings table; `--node`, `--name`, `--templates`, `--skip CHECK` (repeatable) |
+
+| Check | Finding | Severity |
+|---|---|---|
+| `boot` | boot order lists no existing disk while a CD/NIC is listed: `-boot strict=on` never tries the disk, SeaBIOS resets every second | ERROR |
+| `boot` | boot order names only missing devices / some missing devices / ISO boots before the disk | WARN / INFO / INFO |
+| `firmware` | OVMF without `efidisk0` (boot entries lost each start); `efidisk0` with SeaBIOS (bios switched); `win11` without OVMF or `tpmstate0` | WARN |
+| `cpu` | custom CPU model unknown on the node | ERROR |
+| `cpu` | `win11` on `kvm64` and other CPUs without SSE4.2/POPCNT (24H2, Server 2025 do not boot); `host` with different host CPUs in the cluster (live migration crashes) | WARN |
+| `machine` | pinned machine version not supported by the node's QEMU | ERROR |
+| `disk` | `aio=native` with `cache=writeback/writethrough/unsafe` (QEMU refuses to start); `format=` contradicts the file extension | ERROR |
+| `disk` | `cache=unsafe`; explicit `aio=io_uring` on cifs/lvm | WARN |
+| `memory` | memory hotplug without `numa: 1` (start fails) | ERROR |
+| `memory` | node: running VMs' RAM exceeds node RAM, or node RAM >= 95% used (OOM killer) | WARN |
+| `volume`, `snippet` | disk, ISO, efidisk, tpmstate, hookscript or cicustom snippet not on its storage, or storage unknown | ERROR |
+| `storage` | storage disabled, not enabled on the VM's node, or not active there (NFS not mounted) | ERROR |
+| `storage` | NFS mounted `soft` (timeouts become guest I/O errors); usage > `--max-usage 85` | WARN, ERROR >= 95% |
+| `shared` | same volume attached to two VMs | ERROR |
+| `owner` | disk named for another VM: destroying that VM deletes it | WARN, INFO if that VM is gone |
+| `duplicate` | MAC, SMBIOS UUID or vmgenid on two VMs | WARN |
+| `state` | QEMU paused on I/O error, crashed (`internal-error`, `guest-panicked`) | ERROR |
+| `state` | paused without lock or task | WARN |
+| `lock` | lock without running task: stopped (start refused) / running | ERROR / WARN |
+| `ostype` | guest agent reports Windows on a non-Windows ostype (no Hyper-V enlightenments, CLOCK_WATCHDOG_TIMEOUT) or Linux on a Windows ostype | WARN |
+| `agent` | agent enabled but not responding (backup fs-freeze timeout) | WARN, `--no-agent` skips |
+| `watchdog` | watchdog device resets or powers off the guest when its daemon stalls | INFO |
+| `pending` | pending changes, boot relevant (`bios`, `machine`, `boot`, `cpu`, disks, ...) / other | WARN / INFO |
+| `ha` | HA state `error` / `fence`, `recovery` | ERROR / WARN |
+| `task` | failed `qmstart` (VM still stopped) / other start, reboot, shutdown, migrate, resume failures, with the last task log line | ERROR / WARN, `--tasks-since 7d` |
+| `log` | node journal: OOM kill of a VM, HA watchdog fence, QEMU segfault | ERROR, `--log-since 24h` |
+| `log` | node journal: `nfs: server not responding`, NFSv4 state/lease or lock reclaim failure, kvm hung-task | WARN |
+| `image` | `--images`: qcow2 corrupt flag, broken backing chain, `qemu-img check` corruptions on stopped VMs | ERROR |
+| `image` | `--images`: probed format differs from config / virtual size differs from `size=` / leaked clusters | WARN / INFO / INFO |
+| `fetch` | config, status or node endpoint unreadable | ERROR / WARN |
+
+| Example | Action |
+|---|---|
+| `pvevm check -q` | all VMs, no INFO |
+| `pvevm check 100-199 --log-since 7d` | journal of the last week |
+| `pvevm check --images --node pve1` | plus `qemu-img` on every file-storage disk mounted here (NFS: all nodes' VMs) |
+| `pvevm list --name '^win'` | firmware/CPU/machine overview of Windows VMs |
+
+| Topic | Behaviour |
+|---|---|
+| config source | `/etc/pve` files on a node (fast), else API; `--config-source` |
+| cross-VM checks | all VM configs are read, findings only for selected VMs |
+| volume lists | shared storages listed once, local storages per node; unreadable list: `fetch` WARN, its volumes unchecked |
+| `--images` | pvesh backend only; `qemu-img info -U` (60 s timeout), `qemu-img check -U` on stopped VMs (600 s), never writes |
+| not detectable | guest-side causes (driver, filesystem, BSOD): `ostype`, `agent`, `log` and `image` point at them |
 
 ## Development
 

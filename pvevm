@@ -1,0 +1,1404 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Raphael Friedmann
+"""pvevm - audit QEMU VMs cluster-wide for causes of failed boots and unplanned restarts.
+
+Checks configs (boot order, firmware, CPU/machine model, disk options, storage reachability, volumes), runtime
+state (paused on I/O error, guest agent, OS type), HA state, failed start tasks and node journals (OOM kills,
+NFS timeouts, fencing). Runs on a PVE node via pvesh, or remotely via API token. Exit 1 on findings.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+
+VERSION = "0.1.0"
+
+# ==== shared:begin
+UPID_RE = re.compile(r"UPID:[^\s\"']+")
+SEVERITY_RANK = {"ERROR": 0, "WARN": 1, "INFO": 2}
+AGE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y": 31536000}
+
+
+class PveError(Exception):
+    """Fatal or per-item error with a user-facing message."""
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_age(text):
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhdwy]?)\s*", str(text))
+    if not m:
+        raise argparse.ArgumentTypeError(f"invalid age '{text}' (examples: 30d, 12h, 2w, 90m)")
+    return int(float(m.group(1)) * AGE_UNITS[m.group(2) or "d"])
+
+
+def parse_idspec(text):
+    """'all' -> None, '100,105,200-210' -> set of vmids."""
+    if text in ("all", "*"):
+        return None
+    ids = set()
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            raise argparse.ArgumentTypeError(f"invalid guest spec '{part}' (examples: 100, 100,101, 200-210, all)")
+        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+        if b < a or b - a > 1000000:
+            raise argparse.ArgumentTypeError(f"invalid range '{part}'")
+        ids.update(range(a, b + 1))
+    if not ids:
+        raise argparse.ArgumentTypeError("empty guest spec")
+    return ids
+
+
+def regex(text):
+    try:
+        return re.compile(text)
+    except re.error as e:
+        raise argparse.ArgumentTypeError(f"invalid regex '{text}': {e}")
+
+
+def positive_int(text):
+    v = _int(text)
+    if v is None or v < 1:
+        raise argparse.ArgumentTypeError(f"expected integer >= 1, got '{text}'")
+    return v
+
+
+def fmt_age(sec):
+    if sec is None:
+        return "?"
+    sec = max(0, int(sec))
+    if sec >= 172800:
+        return f"{sec // 86400}d"
+    if sec >= 3600:
+        return f"{sec // 3600}h"
+    return f"{sec // 60}m"
+
+
+def fmt_time(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "-"
+
+
+def fmt_size(n):
+    if n is None:
+        return "?"
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def short(text, n=50):
+    line = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    return line if len(line) <= n else line[: n - 3] + "..."
+
+
+class C:
+    on = False
+
+    @classmethod
+    def wrap(cls, code, s):
+        return f"\033[{code}m{s}\033[0m" if cls.on and s else s
+
+    @classmethod
+    def red(cls, s):
+        return cls.wrap("31", s)
+
+    @classmethod
+    def yellow(cls, s):
+        return cls.wrap("33", s)
+
+    @classmethod
+    def green(cls, s):
+        return cls.wrap("32", s)
+
+    @classmethod
+    def dim(cls, s):
+        return cls.wrap("2", s)
+
+    @classmethod
+    def bold(cls, s):
+        return cls.wrap("1", s)
+
+
+SEV_COLOR = {"ERROR": C.red, "WARN": C.yellow, "INFO": C.dim}
+
+
+def print_table(headers, rows, colorize=None):
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(str(cell)))
+    last = len(headers) - 1
+    print("  ".join(h if i == last else h.ljust(widths[i]) for i, h in enumerate(headers)))
+    for r in rows:
+        cells = []
+        for i, cell in enumerate(r):
+            s = str(cell) if i == last else str(cell).ljust(widths[i])
+            cells.append(colorize(i, str(cell), s) if colorize else s)
+        print("  ".join(cells).rstrip())
+
+
+def print_findings(findings, columns):
+    """columns: list of (header, getter); first column must be severity."""
+    rows = [[get(f) for _, get in columns] for f in findings]
+    print_table([h for h, _ in columns], rows, colorize=lambda i, raw, s: SEV_COLOR[raw](s) if i == 0 else s)
+
+
+def severity_counts(findings):
+    return {k: sum(1 for f in findings if f.severity == k) for k in SEVERITY_RANK}
+
+
+def exit_code(counts, fail_on):
+    if fail_on == "never":
+        return 0
+    return 1 if counts["ERROR"] or (fail_on == "warn" and counts["WARN"]) else 0
+
+
+class PveshBackend:
+    """Local node: pvesh proxies calls to other cluster nodes itself."""
+
+    local = True
+
+    def __init__(self, binary="pvesh"):
+        self.binary = binary
+
+    def seg(self, text):
+        return text
+
+    def _run(self, method, path, params):
+        cmd = [self.binary, method, path, "--output-format", "json"]
+        for k, v in params.items():
+            cmd += ["--" + k, str(v)]
+        try:
+            # own session: Ctrl-C must not kill a running pvesh worker mid-task
+            # no tty on stdin: pvesh would tcsetpgrp it for a worker, which fails outside the tty's session
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, start_new_session=True)
+        except OSError as e:
+            raise PveError(f"cannot run {self.binary}: {e}") from e
+        if p.returncode != 0:
+            msg = " | ".join(l.strip() for l in (p.stderr or p.stdout).strip().splitlines() if l.strip())
+            raise PveError(f"pvesh {method} {path}: {msg or 'exit code ' + str(p.returncode)}")
+        return p.stdout
+
+    def get(self, path, **params):
+        out = self._run("get", path, params).strip()
+        if not out:
+            return None
+        try:
+            return json.loads(out)
+        except ValueError as e:
+            raise PveError(f"pvesh get {path}: invalid JSON: {e}") from e
+
+    def delete(self, path, **params):
+        m = UPID_RE.search(self._run("delete", path, params))
+        return m.group(0) if m else None
+
+    def set(self, path, **params):
+        m = UPID_RE.search(self._run("set", path, params))
+        return m.group(0) if m else None
+
+    def create(self, path, **params):
+        """POST: returns the decoded result, a UPID or a volume id.
+
+        The result is the last line: PVE prints tool output in front of it (qemu-img 'Formatting ...' on alloc).
+        """
+        lines = [l for l in self._run("create", path, params).splitlines() if l.strip()]
+        if not lines:
+            return None
+        try:
+            return json.loads(lines[-1])
+        except ValueError:
+            return lines[-1].strip()
+
+
+class ApiBackend:
+    """Remote: https://host:8006 with an API token (USER@REALM!ID=SECRET)."""
+
+    local = False
+
+    def __init__(self, url, token, verify=True):
+        if "://" not in url:
+            url = "https://" + url
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.port:
+            host = parsed.hostname or ""
+            host = f"[{host}]" if ":" in host else host  # IPv6 literal
+            parsed = parsed._replace(netloc=host + ":8006")
+        self.base = f"{parsed.scheme}://{parsed.netloc}/api2/json"
+        token = token.strip()
+        if token.startswith("PVEAPIToken="):
+            token = token[len("PVEAPIToken="):]
+        self.headers = {"Authorization": "PVEAPIToken=" + token, "Accept": "application/json"}
+        self.ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+
+    def seg(self, text):
+        """Encode one path segment that may contain '/' (volume ids)."""
+        return urllib.parse.quote(text, safe=":")
+
+    def _req(self, method, path, params):
+        url = self.base + urllib.parse.quote(path, safe="/%:")
+        data, headers = None, dict(self.headers)
+        q = urllib.parse.urlencode(params)
+        if method in ("PUT", "POST"):
+            data = q.encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif q:
+            url += "?" + q
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=120) as r:
+                return json.load(r).get("data")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace").strip()
+            raise PveError(f"{method} {path}: HTTP {e.code} {e.reason} {body}".strip()) from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise PveError(f"{method} {path}: {e}") from e
+
+    def get(self, path, **params):
+        return self._req("GET", path, params)
+
+    def delete(self, path, **params):
+        m = UPID_RE.search(str(self._req("DELETE", path, params) or ""))
+        return m.group(0) if m else None
+
+    def set(self, path, **params):
+        m = UPID_RE.search(str(self._req("PUT", path, params) or ""))
+        return m.group(0) if m else None
+
+    def create(self, path, **params):
+        return self._req("POST", path, params)
+
+
+def make_backend(args):
+    if args.api_url:
+        if not args.token:
+            raise PveError("--api-url needs --token or PVE_TOKEN")
+        return ApiBackend(args.api_url, args.token, verify=not args.insecure)
+    if shutil.which(args.pvesh) or os.path.isfile(args.pvesh):
+        return PveshBackend(args.pvesh)
+    raise PveError("pvesh not found: run on a Proxmox VE node or set --api-url/--token (env PVE_API_URL, PVE_TOKEN)")
+
+
+def wait_task(backend, upid, timeout):
+    """Polls a task until it stops; returns '' or ' [WARNINGS: n]', raises on failure."""
+    node = upid.split(":")[1]
+    path = f"/nodes/{node}/tasks/{upid}"
+    deadline = time.monotonic() + timeout
+    delay, errors = 0.5, 0
+    while True:
+        try:
+            st = backend.get(path + "/status") or {}
+            errors = 0
+        except PveError:
+            # pveproxy restart or network blip: 5 consecutive poll errors are fatal, the task keeps running
+            errors += 1
+            if errors >= 5 or time.monotonic() > deadline:
+                raise
+            st = {}
+        if st.get("status") == "stopped":
+            break
+        if time.monotonic() > deadline:
+            raise PveError(f"task still running after {timeout}s, guest/volume stays locked until it ends: {upid}")
+        time.sleep(delay)
+        delay = min(delay * 1.5, 5)
+    es = str(st.get("exitstatus", ""))
+    if es == "OK":
+        return ""
+    if es.startswith("WARNINGS"):
+        return f" [{es}]"
+    tail = ""
+    try:
+        log = backend.get(path + "/log", limit=1000) or []
+        lines = [str(e.get("t", "")) for e in log if e.get("t")][-5:]
+        tail = (" | " + " | ".join(lines)) if lines else ""
+    except PveError:
+        pass
+    raise PveError(f"task failed: {es}{tail}")
+
+
+class Stopper:
+    """SIGINT: first press stops after the running operation, second aborts."""
+
+    def __init__(self):
+        self.stop = False
+        self.old = None
+
+    def __call__(self, signum, frame):
+        if self.stop:
+            raise KeyboardInterrupt
+        self.stop = True
+        print("\nstopping after the running operation(s), Ctrl-C again aborts", file=sys.stderr, flush=True)
+
+    def __enter__(self):
+        self.old = signal.signal(signal.SIGINT, self)
+        return self
+
+    def __exit__(self, *exc):
+        signal.signal(signal.SIGINT, self.old)
+        return False
+
+
+def confirm(args):
+    """True if execution may proceed (--yes or interactive y)."""
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        raise PveError("stdin is not a terminal: pass --yes to confirm")
+    try:
+        return input("proceed? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        print()
+        return False
+
+
+def common_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    conn = common.add_argument_group("connection (default: local pvesh)")
+    conn.add_argument("--api-url", default=os.environ.get("PVE_API_URL"),
+                      help="remote API, e.g. https://pve1:8006 (env PVE_API_URL)")
+    conn.add_argument("--token", default=os.environ.get("PVE_TOKEN"),
+                      help="API token USER@REALM!ID=SECRET (env PVE_TOKEN)")
+    conn.add_argument("--insecure", action="store_true",
+                      default=os.environ.get("PVE_INSECURE", "") not in ("", "0"),
+                      help="skip TLS verification (env PVE_INSECURE=1)")
+    conn.add_argument("--pvesh", default="pvesh", help="pvesh binary (default: pvesh)")
+    common.add_argument("-j", "--jobs", type=positive_int, default=8, help="parallel API reads (default 8)")
+    common.add_argument("--no-color", action="store_true", help="no ANSI colors (also env NO_COLOR)")
+    return common
+
+
+def filter_parser():
+    filt = argparse.ArgumentParser(add_help=False)
+    fg = filt.add_argument_group("guest filters")
+    fg.add_argument("--node", action="append", help="only this node (repeatable)")
+    fg.add_argument("--type", choices=["qemu", "lxc"], help="only VMs or containers")
+    fg.add_argument("--name", type=regex, help="regex on guest name")
+    return filt
+
+
+def guest_filtered(args, vmid, node, gtype, name):
+    """True if the guest passes GUESTS/--node/--type/--name."""
+    if getattr(args, "guests", None) is not None and vmid not in args.guests:
+        return False
+    if args.node and node not in args.node:
+        return False
+    if args.type and gtype != args.type:
+        return False
+    return not (args.name and not args.name.search(name or ""))
+
+
+def run_main(parser, commands, readonly, prog, argv=None):
+    args = parser.parse_args(argv)
+    C.on = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+    if args.cmd in readonly and hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        return commands[args.cmd](make_backend(args), args)
+    except PveError as e:
+        print(f"{prog}: error: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+# ==== shared:end
+
+
+DRIVE_RE = re.compile(r"^(ide|sata|scsi|virtio)\d+$")
+SPECIAL_DRIVES = ("efidisk0", "tpmstate0")
+NET_RE = re.compile(r"^net\d+$")
+MAC_RE = re.compile(r"=((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})(?:,|$)")
+STORAGE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\-_.]*$")
+LINKED_RE = re.compile(r"^((?:\d+/)?base-\d+-disk-\d+(?:\.\w+)?)/(.+)$")
+OWNER_RE = re.compile(r"(?:^|/)(?:vm|base)-(\d+)-disk-\d+(?:\.\w+)?$")
+MACHINE_RE = re.compile(r"^pc-(i440fx|q35)-(\d+)\.(\d+)(?:\+pve\d+)?$")
+SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([KMGT]?)$")
+WINDOWS_OSTYPES = {"wxp", "w2k", "w2k3", "w2k8", "wvista", "win7", "win8", "win10", "win11"}
+# no SSE4.2/POPCNT: Windows 11 24H2 and Server 2025 stop at boot
+OLD_CPUS = {"kvm64", "qemu64", "kvm32", "qemu32", "486", "pentium", "pentium2", "pentium3", "coreduo", "core2duo",
+            "athlon", "phenom", "n270", "Conroe", "Penryn"}
+FILE_STORAGE_TYPES = ("dir", "nfs", "cifs", "cephfs", "glusterfs")
+SHARED_TYPES = ("nfs", "cifs", "cephfs", "glusterfs", "rbd", "iscsi", "iscsidirect", "zfs", "pbs")
+NO_IO_URING = ("cifs", "lvm")  # qemu-server never picks io_uring there by default: I/O hangs
+BOOT_KEYS = {"bios", "machine", "boot", "bootdisk", "cpu", "scsihw", "efidisk0", "tpmstate0", "ostype", "args"}
+TASK_TYPES = ("qmstart", "qmreboot", "qmshutdown", "qmigrate", "qmresume")
+QMP_CRASHED = ("internal-error", "guest-panicked")
+QEMU_IMG_TIMEOUT = 60
+QEMU_CHECK_TIMEOUT = 600
+FULL_PCT = 95
+CHECKS = ("fetch", "state", "lock", "boot", "firmware", "cpu", "machine", "disk", "memory", "volume", "storage",
+          "shared", "owner", "snippet", "ostype", "agent", "watchdog", "pending", "duplicate", "ha", "task", "log",
+          "image")
+
+# (key, regex, severity, detail): {0}, {1} are regex groups; a 'vm' key's group 1 is the vmid
+LOG_PATTERNS = (
+    ("oom", re.compile(r"oom-kill:.*task_memcg=/qemu\.slice/(\d+)\.scope"), "ERROR",
+     "QEMU killed by the OOM killer: VM was powered off (HA restarts it)"),
+    ("nfs-timeout", re.compile(r"nfs: server (\S+) not responding"), "WARN",
+     "NFS server {0} not responding: guest I/O stalls, guests may crash, hang or reset"),
+    ("nfs-state", re.compile(r"NFS: state manager.* failed on NFSv4 server (\S+)"), "WARN",
+     "NFSv4 lease/state recovery failed on server {0}: QEMU can lose its image locks, I/O errors follow"),
+    ("nfs-lock", re.compile(r"nfs4_reclaim_open_state: (Lock reclaim failed)"), "WARN",
+     "NFSv4 lock reclaim failed after a server restart/failover: I/O errors in guests"),
+    ("hung", re.compile(r"task (kvm|qemu\S*):\d+ blocked for more than \d+ seconds"), "WARN",
+     "{0} hung on I/O (kernel hung-task warning): storage stall"),
+    ("fence", re.compile(r"watchdog-mux.*client watchdog expired"), "ERROR",
+     "HA watchdog expired: node fenced (hard reset), all its VMs restarted"),
+    ("segfault", re.compile(r"\b(kvm|qemu-system-\S+)\[\d+\]: segfault"), "ERROR",
+     "QEMU process crashed (segfault): VM powered off"),
+)
+
+
+@dataclass
+class Finding:
+    severity: str
+    vmid: int | None
+    name: str
+    node: str
+    check: str
+    detail: str
+
+
+@dataclass
+class Vm:
+    vmid: int
+    node: str
+    name: str = ""
+    status: str = ""
+    template: bool = False
+    lock: str | None = None
+    maxmem: int | None = None
+    conf: dict = field(default_factory=dict)       # next start: pending changes applied
+    pending: list = field(default_factory=list)    # keys that change at next start
+    qmp: str | None = None
+    osinfo: dict | None = None
+    agent_error: str | None = None
+    error: str | None = None
+
+    @property
+    def path(self):
+        return f"/nodes/{self.node}/qemu/{self.vmid}"
+
+
+@dataclass
+class Ctx:
+    nodes: dict = field(default_factory=dict)          # name -> resources entry
+    vms: dict = field(default_factory=dict)            # vmid -> Vm, all QEMU guests
+    selected: list = field(default_factory=list)       # Vm passing filters
+    storage_cfg: dict = field(default_factory=dict)    # storage -> /storage entry
+    storage_res: dict = field(default_factory=dict)    # (node, storage) -> resources entry
+    content: dict = field(default_factory=dict)        # (node | '*', storage) -> set of volnames, None = unreadable
+    machines: dict = field(default_factory=dict)       # node -> {kind: {(major, minor)}}
+    cpus: dict = field(default_factory=dict)           # node -> {model names}
+    cpu_models: dict = field(default_factory=dict)     # node -> host CPU model
+    ha: dict = field(default_factory=dict)             # vmid -> HA status entry
+    busy: set = field(default_factory=set)             # vmids with a running task
+    vzdump_nodes: set = field(default_factory=set)     # nodes running a backup job
+    tasks: dict = field(default_factory=dict)          # vmid -> failed tasks, newest first
+    findings: list = field(default_factory=list)       # collection errors and node-level findings
+    config_source: str = "api"
+
+
+# ---------------------------------------------------------------- config parsing
+
+def prop(value, default_key):
+    """'nfs:100/vm.qcow2,cache=none' -> {default_key: 'nfs:100/vm.qcow2', 'cache': 'none'}."""
+    out = {}
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        k, eq, v = part.partition("=")
+        if eq and re.fullmatch(r"[\w-]+", k):
+            out[k] = v
+        else:
+            out.setdefault(default_key, part)
+    return out
+
+
+def parse_conf(text):
+    """PVE guest .conf -> {section: {key: value}}; '' = current, 'PENDING', snapshot names."""
+    sections, cur = {"": {}}, ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"\[([^\]]+)\]", line)
+        if m:
+            cur = m.group(1)
+            sections.setdefault(cur, {})
+            continue
+        k, sep, v = line.partition(":")
+        if sep:
+            sections[cur][k.strip()] = v.strip()
+    return sections
+
+
+def apply_pending(current, pending):
+    """Config of the next start: (merged config, changed keys)."""
+    conf, keys = dict(current), set()
+    for k, v in pending.items():
+        if k == "delete":
+            for d in v.split(","):
+                d = d.strip().lstrip("!")
+                if d:
+                    conf.pop(d, None)
+                    keys.add(d)
+        else:
+            conf[k] = v
+            keys.add(k)
+    return conf, sorted(keys)
+
+
+def drives(conf):
+    """[(key, volume, opts)] for disk, cdrom, efidisk0 and tpmstate0 keys."""
+    out = []
+    for k in sorted(conf):
+        if DRIVE_RE.match(k) or k in SPECIAL_DRIVES:
+            o = prop(conf[k], "file")
+            out.append((k, o.get("file", ""), o))
+    return out
+
+
+def is_cdrom(opts):
+    return opts.get("media") == "cdrom"
+
+
+def split_volid(vol):
+    """'nfs:100/vm-100-disk-0.qcow2' -> ('nfs', '100/vm-100-disk-0.qcow2'); paths, 'none', 'cdrom' -> None."""
+    if not vol or vol in ("none", "cdrom") or vol.startswith("/"):
+        return None
+    st, sep, name = vol.partition(":")
+    return (st, name) if sep and name and STORAGE_ID_RE.match(st) else None
+
+
+def norm_vol(volname):
+    """Linked clone 'base-200-disk-0/vm-100-disk-0' -> 'vm-100-disk-0'."""
+    m = LINKED_RE.match(volname)
+    return m.group(2) if m else volname
+
+
+def vol_ext(volname):
+    m = re.search(r"\.(raw|qcow2|vmdk)$", volname)
+    return m.group(1) if m else None
+
+
+def parse_size(text):
+    m = SIZE_RE.match(str(text or "").strip())
+    if not m:
+        return None
+    return int(float(m.group(1)) * 1024 ** " KMGT".index(m.group(2) or " "))
+
+
+def boot_order(conf):
+    """Device keys with a boot index, as qemu-server assigns them; None = not determinable."""
+    b = conf.get("boot")
+    o = prop(b, "legacy") if b is not None else {}
+    if "order" in o:
+        return [d for d in o["order"].split(";") if d]
+    legacy = o.get("legacy", "cdn")
+    if not re.fullmatch(r"[acdn]{1,4}", legacy) or (b is None and not conf.get("bootdisk")):
+        return None
+    order = []
+    for ch in legacy:  # qemu-server bootorder_from_legacy: 'c' = bootdisk only
+        if ch == "c" and conf.get("bootdisk") in conf:
+            order.append(conf["bootdisk"])
+        elif ch == "d":
+            order += [k for k, _, o2 in drives(conf) if is_cdrom(o2)]
+        elif ch == "n":
+            order += sorted((k for k in conf if NET_RE.match(k)), key=lambda k: int(k[3:]))
+    return order
+
+
+def machine_version(value):
+    m = MACHINE_RE.match(prop(value, "type").get("type", ""))
+    return (m.group(1), (int(m.group(2)), int(m.group(3)))) if m else None
+
+
+def agent_enabled(conf):
+    return prop(conf.get("agent", "0"), "enabled").get("enabled") == "1"
+
+
+def cpu_type(conf):
+    return prop(conf.get("cpu", ""), "cputype").get("cputype") or "kvm64"
+
+
+# ---------------------------------------------------------------- collect
+
+def _local_node(backend):
+    try:
+        for e in backend.get("/cluster/status") or []:
+            if e.get("type") == "node" and _int(e.get("local")):
+                return e.get("name")
+    except PveError:
+        pass
+    return socket.gethostname().split(".")[0]
+
+
+def read_conf_file(root, vm):
+    with open(os.path.join(root, "nodes", vm.node, "qemu-server", f"{vm.vmid}.conf"), encoding="utf-8",
+              errors="replace") as f:
+        sec = parse_conf(f.read())
+    vm.conf, vm.pending = apply_pending(sec[""], sec.get("PENDING", {}))
+
+
+def read_conf_api(backend, vm, pending):
+    # GET config returns the config with pending changes applied: what the next start uses
+    vm.conf = {k: str(v) for k, v in (backend.get(vm.path + "/config") or {}).items()}
+    if pending:
+        vm.pending = sorted(str(e.get("key")) for e in backend.get(vm.path + "/pending") or []
+                            if "pending" in e or "delete" in e)
+
+
+def collect(backend, args, runtime=True):
+    ctx = Ctx()
+    now = time.time()
+    for r in backend.get("/cluster/resources") or []:
+        t = r.get("type")
+        if t == "node" and r.get("node"):
+            ctx.nodes[r["node"]] = r
+        elif t == "qemu" and _int(r.get("vmid")) is not None:
+            vm = Vm(_int(r["vmid"]), r.get("node") or "", r.get("name") or "", r.get("status") or "",
+                    bool(_int(r.get("template"))), r.get("lock") or None, _int(r.get("maxmem")))
+            ctx.vms[vm.vmid] = vm
+        elif t == "storage" and r.get("node") and r.get("storage"):
+            ctx.storage_res[(r["node"], r["storage"])] = r
+    ctx.selected = sorted((v for v in ctx.vms.values()
+                           if guest_filtered(args, v.vmid, v.node, "qemu", v.name)
+                           and (args.templates or not v.template)), key=lambda v: v.vmid)
+    try:
+        ctx.storage_cfg = {c["storage"]: c for c in backend.get("/storage") or [] if c.get("storage")}
+    except PveError as e:
+        raise PveError(f"cannot read storage config: {e}") from e
+
+    files_ok = os.path.isdir(os.path.join(args.pve_dir, "nodes"))
+    mode = args.config_source
+    if mode == "auto":
+        mode = "files" if backend.local and files_ok else "api"
+    if mode == "files" and not files_ok:
+        raise PveError(f"--config-source files: {args.pve_dir}/nodes not found")
+    ctx.config_source = mode
+    selected_ids = {v.vmid for v in ctx.selected}
+
+    def load(vm):
+        try:
+            if mode == "files":
+                read_conf_file(args.pve_dir, vm)
+            else:
+                read_conf_api(backend, vm, vm.vmid in selected_ids)
+            vm.lock = vm.lock or vm.conf.get("lock") or None
+        except (PveError, OSError, ValueError) as e:
+            vm.error = f"config: {e}"
+
+    online = sorted(n for n, r in ctx.nodes.items() if r.get("status") == "online")
+
+    def node_get(job):
+        node, ep = job
+        try:
+            return job, backend.get(f"/nodes/{node}/{ep}"), None
+        except PveError as e:
+            return job, None, str(e)
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        list(ex.map(load, ctx.vms.values()))
+        vm_nodes = sorted({v.node for v in ctx.selected} & set(online))
+        jobs = []
+        if runtime:
+            jobs = [(n, "status") for n in online] + [(n, ep) for n in vm_nodes for ep in ("capabilities/qemu/machines", "capabilities/qemu/cpu")]
+        for (node, ep), out, err in ex.map(node_get, jobs):
+            if err:
+                ctx.findings.append(Finding("WARN", None, "", node, "fetch", f"{ep}: {err}"))
+            elif ep == "status":
+                model = ((out or {}).get("cpuinfo") or {}).get("model")
+                if model:
+                    ctx.cpu_models[node] = model
+            elif ep.endswith("machines"):
+                for m in out or []:
+                    mv = MACHINE_RE.match(str(m.get("id") or ""))
+                    if mv:
+                        ctx.machines.setdefault(node, {}).setdefault(mv.group(1), set()).add(
+                            (int(mv.group(2)), int(mv.group(3))))
+            else:
+                ctx.cpus[node] = {str(c.get("name")) for c in out or [] if c.get("name")}
+    if not runtime:
+        return ctx
+
+    try:
+        for t in backend.get("/cluster/tasks") or []:
+            vmid = _int(t.get("id"))
+            if not t.get("endtime"):
+                if vmid is not None:
+                    ctx.busy.add(vmid)
+                if t.get("type") == "vzdump":
+                    ctx.vzdump_nodes.add(t.get("node"))
+                continue
+            st = str(t.get("status") or "")
+            if (vmid is not None and t.get("type") in TASK_TYPES and st != "OK" and not st.startswith("WARNINGS")
+                    and args.tasks_since and _int(t.get("starttime")) and now - int(t["starttime"]) <= args.tasks_since):
+                ctx.tasks.setdefault(vmid, []).append(t)
+    except PveError as e:
+        ctx.findings.append(Finding("WARN", None, "", "", "fetch", f"/cluster/tasks: {e}"))
+    for lst in ctx.tasks.values():
+        lst.sort(key=lambda t: -int(t["starttime"]))
+    try:
+        for e in backend.get("/cluster/ha/status/current") or []:
+            m = re.fullmatch(r"vm:(\d+)", str(e.get("sid") or ""))
+            if e.get("type") == "service" and m:
+                ctx.ha[int(m.group(1))] = e
+    except PveError as e:
+        ctx.findings.append(Finding("WARN", None, "", "", "fetch", f"/cluster/ha/status/current: {e}"))
+
+    def runtime_state(vm):
+        if vm.error or vm.status != "running" or vm.node not in online:
+            return
+        try:
+            st = backend.get(vm.path + "/status/current") or {}
+            vm.qmp = st.get("qmpstatus")
+            vm.lock = vm.lock or st.get("lock") or None
+        except PveError as e:
+            vm.error = f"status: {e}"
+            return
+        if agent_enabled(vm.conf) and not args.no_agent:
+            try:
+                vm.osinfo = (backend.get(vm.path + "/agent/get-osinfo") or {}).get("result") or {}
+            except PveError as e:
+                vm.agent_error = str(e)
+
+    def last_reason(t):
+        try:
+            log = backend.get(f"/nodes/{t.get('node')}/tasks/{t.get('upid')}/log", limit=1000) or []
+        except PveError:
+            return
+        lines = [str(e.get("t") or "") for e in log if e.get("t") and not str(e.get("t")).startswith("TASK ")]
+        if lines:
+            t["reason"] = lines[-1]
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        list(ex.map(runtime_state, ctx.selected))
+        list(ex.map(last_reason, [lst[0] for vmid, lst in ctx.tasks.items() if vmid in selected_ids]))
+    load_content(backend, ctx, args, online)
+    return ctx
+
+
+def storage_shared(ctx, st):
+    cfg = ctx.storage_cfg.get(st) or {}
+    if _int(cfg.get("shared")) or cfg.get("type") in SHARED_TYPES:
+        return True
+    return any(_int(r.get("shared")) for (n, s), r in ctx.storage_res.items() if s == st)
+
+
+def scope(ctx, st, node):
+    return ("*", st) if storage_shared(ctx, st) else (node, st)
+
+
+def vm_volumes(vm):
+    """[(key, volid, storage, volname, opts)] of drives and snippets that must exist at start."""
+    out = []
+    for k, vol, o in drives(vm.conf):
+        sv = split_volid(vol)
+        if sv and "-cloudinit" not in sv[1]:  # regenerated at start
+            out.append((k, vol, sv[0], sv[1], o))
+    snippets = [("hookscript", vm.conf.get("hookscript"))]
+    snippets += [(f"cicustom {k}", v) for k, v in prop(vm.conf.get("cicustom"), "user").items()]
+    for k, vol in snippets:
+        sv = split_volid(vol)
+        if sv:
+            out.append((k, vol, sv[0], sv[1], {}))
+    return out
+
+
+def load_content(backend, ctx, args, online):
+    wanted = {}
+    for vm in ctx.selected:
+        if vm.error or vm.node not in online:
+            continue
+        for _, _, st, _, _ in vm_volumes(vm):
+            if st not in ctx.storage_cfg:
+                continue
+            key = scope(ctx, st, vm.node)
+            if key[0] == "*":
+                nodes = [n for n in [vm.node] + online
+                         if (ctx.storage_res.get((n, st)) or {}).get("status") == "available"]
+                wanted.setdefault(key, nodes[0] if nodes else None)
+            elif (ctx.storage_res.get((vm.node, st)) or {}).get("status") == "available":
+                wanted[key] = vm.node
+
+    def fetch(item):
+        (sc, st), node = item
+        if node is None:
+            return
+        try:
+            vols = set()
+            for e in backend.get(f"/nodes/{node}/storage/{st}/content") or []:
+                sv = split_volid(str(e.get("volid") or ""))
+                if sv:
+                    vols.add(norm_vol(sv[1]))
+            ctx.content[(sc, st)] = vols
+        except PveError as e:
+            ctx.content[(sc, st)] = None
+            ctx.findings.append(Finding("WARN", None, "", node, "fetch", f"storage {st} content: {e}"))
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        list(ex.map(fetch, wanted.items()))
+
+
+def scan_journals(backend, ctx, args, now):
+    filtered = args.guests is not None or bool(args.node) or bool(args.name)
+    nodes = sorted({v.node for v in ctx.selected} if filtered else ctx.nodes)
+    nodes = [n for n in nodes if (ctx.nodes.get(n) or {}).get("status") == "online"]
+    since = int(now - args.log_since)
+    selected = {v.vmid: v for v in ctx.selected}
+
+    def fetch(node):
+        try:
+            return node, backend.get(f"/nodes/{node}/journal", since=since) or [], None
+        except PveError as e:
+            return node, [], str(e)
+
+    out = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        results = list(ex.map(fetch, nodes))
+    for node, lines, err in results:
+        if err:
+            out.append(Finding("WARN", None, "", node, "fetch", f"journal: {err}"))
+            continue
+        hits = {}
+        for line in lines:
+            line = str(line)
+            for key, rx, sev, text in LOG_PATTERNS:
+                m = rx.search(line)
+                if m:
+                    h = hits.setdefault((key, m.groups()), {"n": 0, "sev": sev, "text": text})
+                    h["n"] += 1
+                    h["last"] = line
+        for (key, groups), h in sorted(hits.items()):
+            detail = h["text"].format(*groups) + f": {h['n']}x since {fmt_time(since)}, last: {short(h['last'], 110)}"
+            if key == "oom":
+                vm = selected.get(int(groups[0]))
+                if vm or not filtered:
+                    out.append(Finding(h["sev"], int(groups[0]), vm.name if vm else "", node, "log", detail))
+            else:
+                out.append(Finding(h["sev"], None, "", node, "log", detail))
+    return out
+
+
+# ---------------------------------------------------------------- checks
+
+def check_vm(ctx, vm, args):
+    out = []
+
+    def add(sev, check, detail):
+        out.append(Finding(sev, vm.vmid, vm.name, vm.node, check, detail))
+
+    if vm.error:
+        add("ERROR" if vm.error.startswith("config") else "WARN", "fetch", vm.error)
+        if not vm.conf:
+            return out
+    c = vm.conf
+    ostype = c.get("ostype", "other")
+    windows = ostype in WINDOWS_OSTYPES
+    bios = c.get("bios", "seabios")
+    drv = drives(c)
+    disks = [k for k, _, o in drv if DRIVE_RE.match(k) and not is_cdrom(o)]
+    online = (ctx.nodes.get(vm.node) or {}).get("status") == "online"
+    if not online:
+        add("INFO", "state", f"node {vm.node} not online: runtime and storage checks skipped")
+
+    # runtime state
+    busy = vm.vmid in ctx.busy or (vm.lock == "backup" and vm.node in ctx.vzdump_nodes)
+    if vm.qmp == "io-error":
+        add("ERROR", "state", "paused on I/O error: storage full or unreachable; fix storage, then 'qm resume "
+                              f"{vm.vmid}'")
+    elif vm.qmp in QMP_CRASHED:
+        add("ERROR", "state", f"guest crashed (QEMU status {vm.qmp}): check the guest's own logs, then reset")
+    elif vm.qmp in ("paused", "prelaunch") and not vm.lock and not busy:
+        add("WARN", "state", f"QEMU status {vm.qmp} without lock or task: 'qm resume {vm.vmid}'")
+    if vm.lock and not busy:
+        if vm.lock == "suspended":
+            add("INFO", "lock", "hibernated: next start resumes the saved RAM state")
+        elif vm.status == "running":
+            add("WARN", "lock", f"locked '{vm.lock}' without running task: stale? 'qm unlock {vm.vmid}' on {vm.node}")
+        else:
+            add("ERROR", "lock", f"locked '{vm.lock}' without running task: start is refused; 'qm unlock "
+                                 f"{vm.vmid}' on {vm.node}")
+
+    # boot order: qemu-server starts QEMU with -boot strict=on, devices without boot index are never tried
+    order = boot_order(c)
+    if order is not None and disks:
+        present = [d for d in order if d in c]
+        missing = [d for d in order if d not in c]
+        # passthrough NVMe/USB boot devices count as disks
+        listed_disks = [d for d in present if d in disks or re.match(r"^(hostpci|usb)\d+$", d)]
+        text = "boot order '" + ";".join(order) + "'" if "order" in prop(c.get("boot"), "legacy") else (
+            f"legacy boot '{prop(c.get('boot'), 'legacy').get('legacy', 'cdn')}', bootdisk "
+            f"'{c.get('bootdisk', '-')}'")
+        if not listed_disks and present:
+            add("ERROR", "boot", f"{text} lists no disk ({', '.join(disks)}): firmware tries only "
+                                 f"{', '.join(present)}, then 'No bootable device' and a reset every second; "
+                                 f"'qm set {vm.vmid} --boot order={disks[0]}'")
+        elif not listed_disks:
+            add("WARN", "boot", f"{text} names no existing device: firmware falls back to its default order; "
+                                f"'qm set {vm.vmid} --boot order={disks[0]}'")
+        elif missing:
+            add("INFO", "boot", f"{text} names missing device(s): {', '.join(missing)}")
+        for d in present[:present.index(listed_disks[0])] if listed_disks else []:
+            vol = prop(c.get(d), "file").get("file", "")
+            if DRIVE_RE.match(d) and vol not in ("none", "cdrom", ""):
+                add("INFO", "boot", f"{d} ({vol}) boots before {listed_disks[0]}: a bootable ISO starts instead")
+                break
+
+    # firmware
+    if bios == "ovmf" and "efidisk0" not in c:
+        add("WARN", "firmware", "OVMF without efidisk0: UEFI boot entries are lost at every start, an OS without "
+                                "\\EFI\\BOOT\\BOOTX64.EFI does not boot")
+    if bios != "ovmf" and "efidisk0" in c:
+        add("WARN", "firmware", "efidisk0 present but bios is SeaBIOS: an OS installed in UEFI mode does not boot "
+                                "(bios switched?)")
+    if ostype == "win11":
+        if bios != "ovmf":
+            add("WARN", "firmware", "ostype win11 on SeaBIOS: Windows 11 needs OVMF, efidisk0 and tpmstate0")
+        if "tpmstate0" not in c:
+            add("WARN", "firmware", "ostype win11 without tpmstate0: no TPM, BitLocker asks for the recovery key, "
+                                    "feature updates refuse")
+
+    # cpu, machine
+    cpu = cpu_type(c)
+    if ostype == "win11" and cpu in OLD_CPUS:
+        add("WARN", "cpu", f"cpu {cpu} with ostype win11: no SSE4.2/POPCNT, Windows 11 24H2 and Server 2025 do not "
+                           f"boot; use x86-64-v2-AES or newer")
+    if cpu.startswith("custom-") and vm.node in ctx.cpus and cpu not in ctx.cpus[vm.node]:
+        add("ERROR", "cpu", f"custom CPU model {cpu} not defined on {vm.node}: start fails")
+    models = sorted(set(ctx.cpu_models.values()))
+    if cpu == "host" and len(models) > 1:
+        add("WARN", "cpu", f"cpu host with {len(models)} different host CPU models in the cluster: live migration "
+                           f"to another model can crash the guest ({'; '.join(models)})")
+    mv = machine_version(c.get("machine"))
+    sup = ctx.machines.get(vm.node, {}).get(mv[0]) if mv else None
+    if mv and sup and mv[1] not in sup:
+        newest = max(sup)
+        if mv[1] > newest:
+            add("ERROR", "machine", f"machine {c['machine']} is newer than QEMU on {vm.node} supports "
+                                    f"(max {mv[0]} {newest[0]}.{newest[1]}): start fails, update the node")
+        else:
+            add("ERROR", "machine", f"machine {c['machine']} is no longer supported by QEMU on {vm.node}: start "
+                                    f"fails; pin a supported version")
+
+    # disks
+    for k, vol, o in drv:
+        cache, aio = o.get("cache", "none"), o.get("aio")
+        sv = split_volid(vol)
+        stype = (ctx.storage_cfg.get(sv[0]) or {}).get("type") if sv else None
+        if aio == "native" and cache in ("writeback", "writethrough", "unsafe"):
+            add("ERROR", "disk", f"{k}: aio=native needs cache=none or directsync (O_DIRECT): QEMU refuses to start "
+                                 f"with cache={cache}")
+        if cache == "unsafe":
+            add("WARN", "disk", f"{k}: cache=unsafe ignores guest flushes: a host crash corrupts the guest "
+                                f"filesystem")
+        if aio == "io_uring" and stype in NO_IO_URING:
+            add("WARN", "disk", f"{k}: aio=io_uring on {stype} storage: qemu-server avoids it there by default, "
+                                f"I/O hangs")
+        ext = vol_ext(sv[1]) if sv else None
+        if o.get("format") and ext and o["format"] != ext:
+            add("ERROR", "disk", f"{k}: format={o['format']} but the volume is .{ext}: the guest sees the image "
+                                 f"metadata as disk data, boot fails")
+
+    # memory
+    hot = str(c.get("hotplug", "1"))
+    feats = set() if hot == "0" else {"network", "disk", "usb"} if hot == "1" else set(hot.split(","))
+    if "memory" in feats and str(c.get("numa", "0")) != "1":
+        add("ERROR", "memory", "memory hotplug without numa: 1: start fails ('NUMA needs to be enabled for memory "
+                               "hotplug')")
+
+    # storage and volumes
+    seen = set()
+    for k, vol, st, volname, o in vm_volumes(vm):
+        cfg = ctx.storage_cfg.get(st)
+        what = "snippet" if not (DRIVE_RE.match(k) or k in SPECIAL_DRIVES) else "volume"
+        if cfg is None:
+            add("ERROR", what, f"{k}: storage '{st}' does not exist: start fails")
+            continue
+        if st not in seen:
+            seen.add(st)
+            allowed = [n.strip() for n in str(cfg.get("nodes") or "").split(",") if n.strip()]
+            if _int(cfg.get("disable")):
+                add("ERROR", "storage", f"storage '{st}' is disabled: start fails")
+            elif allowed and vm.node not in allowed:
+                add("ERROR", "storage", f"storage '{st}' is not enabled on {vm.node} (nodes {','.join(allowed)}): "
+                                        f"start fails")
+            elif online:
+                status = (ctx.storage_res.get((vm.node, st)) or {}).get("status")
+                if status != "available":
+                    add("ERROR", "storage", f"storage '{st}' not active on {vm.node} (status {status or 'missing'}): "
+                                            f"start fails; mount/export down?")
+        vols = ctx.content.get(scope(ctx, st, vm.node))
+        if vols is not None and norm_vol(volname) not in vols:
+            add("ERROR", what, f"{k}: {vol} not found on storage {st}: start fails")
+
+    # guest OS vs ostype, agent
+    if vm.agent_error:
+        add("WARN", "agent", f"guest agent enabled but not responding: backup fs-freeze waits for its timeout, "
+                             f"shutdown falls back to ACPI ({short(vm.agent_error, 60)})")
+    elif vm.osinfo:
+        pretty = str(vm.osinfo.get("pretty-name") or vm.osinfo.get("name") or vm.osinfo.get("id") or "?")
+        guest_win = str(vm.osinfo.get("id") or "") == "mswindows" or "windows" in pretty.lower()
+        if guest_win and not windows:
+            add("WARN", "ostype", f"guest runs {pretty} but ostype is {ostype}: no Hyper-V enlightenments, RTC in "
+                                  f"UTC; CLOCK_WATCHDOG_TIMEOUT bluescreens; set ostype win10/win11")
+        elif not guest_win and windows:
+            add("WARN", "ostype", f"guest runs {pretty} but ostype is {ostype}: RTC in local time, Hyper-V flags; "
+                                  f"set ostype l26")
+
+    if "watchdog" in c:
+        w = prop(c["watchdog"], "model")
+        action = w.get("action", "reset")
+        if action in ("reset", "poweroff", "shutdown"):
+            add("INFO", "watchdog", f"{w.get('model', 'i6300esb')} watchdog, action {action}: the guest is "
+                                    f"{'reset' if action == 'reset' else 'powered off'} when its watchdog daemon "
+                                    f"stalls, e.g. during storage I/O stalls")
+
+    if vm.pending:
+        boot_rel = [k for k in vm.pending if k in BOOT_KEYS or DRIVE_RE.match(k)]
+        add("WARN" if boot_rel else "INFO", "pending",
+            f"pending changes apply at next start: {', '.join(vm.pending)}")
+
+    h = ctx.ha.get(vm.vmid)
+    if h and h.get("state") == "error":
+        add("ERROR", "ha", f"HA state error: HA gave up; fix the cause, 'ha-manager set vm:{vm.vmid} --state "
+                           f"disabled', then '--state started'")
+    elif h and h.get("state") in ("fence", "recovery"):
+        add("WARN", "ha", f"HA state {h['state']}: its node failed, HA is recovering the VM")
+
+    by_type = {}
+    for t in ctx.tasks.get(vm.vmid, []):
+        by_type.setdefault(t["type"], []).append(t)
+    for typ, lst in sorted(by_type.items()):
+        t = lst[0]
+        reason = f" | {short(t['reason'], 100)}" if t.get("reason") else ""
+        sev = "ERROR" if typ == "qmstart" and vm.status != "running" else "WARN"
+        add(sev, "task", f"{typ} failed {len(lst)}x in {fmt_age(args.tasks_since)}, last {fmt_time(_int(t['starttime']))}"
+                         f" on {t.get('node')}: {short(t.get('status'), 60)}{reason}")
+    return out
+
+
+def check_cluster(ctx, args):
+    """Volumes shared by two VMs, disks named for another VM, duplicate MAC/UUID/vmgenid, node RAM, storages."""
+    out = []
+    sel = {v.vmid for v in ctx.selected}
+    refs, macs, uuids, genids = {}, {}, {}, {}
+    for vm in ctx.vms.values():
+        for k, vol, o in drives(vm.conf):
+            sv = split_volid(vol)
+            if sv and not is_cdrom(o):
+                refs.setdefault((sv[0], norm_vol(sv[1])), []).append((vm, k, vol))
+        if vm.template:
+            continue
+        for k in vm.conf:
+            if NET_RE.match(k):
+                m = MAC_RE.search(vm.conf[k])
+                if m:
+                    macs.setdefault(m.group(1).upper(), []).append(vm)
+        u = prop(vm.conf.get("smbios1"), "x").get("uuid")
+        if u:
+            uuids.setdefault(u.lower(), []).append(vm)
+        g = vm.conf.get("vmgenid")
+        if g and g != "0":
+            genids.setdefault(g.lower(), []).append(vm)
+
+    for (st, _), users in sorted(refs.items()):
+        ids = sorted({vm.vmid for vm, _, _ in users})
+        if len(ids) > 1:
+            for vm, k, vol in users:
+                if vm.vmid in sel:
+                    others = ", ".join(str(i) for i in ids if i != vm.vmid)
+                    out.append(Finding("ERROR", vm.vmid, vm.name, vm.node, "shared",
+                                       f"{k}: {vol} is also attached to VM {others}: two writers corrupt the disk"))
+        for vm, k, vol in users:
+            m = OWNER_RE.search(norm_vol(vol.split(":", 1)[1]))
+            if vm.vmid in sel and m and int(m.group(1)) != vm.vmid:
+                owner = int(m.group(1))
+                if owner in ctx.vms:
+                    out.append(Finding("WARN", vm.vmid, vm.name, vm.node, "owner",
+                                       f"{k}: {vol} is named for VM {owner}: destroying VM {owner} deletes it"))
+                else:
+                    out.append(Finding("INFO", vm.vmid, vm.name, vm.node, "owner",
+                                       f"{k}: {vol} is named for VM {owner} (gone): a new VM {owner} claims it"))
+
+    for what, table, effect in (("MAC", macs, "network flaps between the VMs"),
+                                ("SMBIOS UUID", uuids, "Windows activation, domain and backup tools confuse them"),
+                                ("vmgenid", genids, "Windows treats them as clones/rollbacks")):
+        for value, users in sorted(table.items()):
+            ids = sorted({v.vmid for v in users})
+            if len(ids) < 2:
+                continue
+            for vm in users:
+                if vm.vmid in sel:
+                    others = ", ".join(str(i) for i in ids if i != vm.vmid)
+                    out.append(Finding("WARN", vm.vmid, vm.name, vm.node, "duplicate",
+                                       f"{what} {value} also on VM {others}: {effect}"))
+
+    # node RAM: the OOM killer picks the largest kvm process
+    vm_nodes = {v.node for v in ctx.selected}
+    for node, r in sorted(ctx.nodes.items()):
+        total = _int(r.get("maxmem"))
+        if r.get("status") != "online" or not total or node not in vm_nodes:
+            continue
+        running = [v for v in ctx.vms.values() if v.node == node and v.status == "running"]
+        want = sum(v.maxmem or 0 for v in running)
+        used = _int(r.get("mem"))
+        if want > total:
+            out.append(Finding("WARN", None, "", node, "memory",
+                               f"{len(running)} running VMs may use {fmt_size(want)} RAM, node has {fmt_size(total)}: "
+                               f"OOM killer kills the largest VM"))
+        elif used and 100.0 * used / total >= FULL_PCT:
+            out.append(Finding("WARN", None, "", node, "memory",
+                               f"node RAM {100.0 * used / total:.0f}% used: OOM killer kills the largest VM"))
+
+    # storages the selected VMs use
+    used_st = {}
+    for vm in ctx.selected:
+        for _, _, st, _, _ in vm_volumes(vm):
+            used_st.setdefault(st, set()).add(vm.node)
+    for st, vm_nodes in sorted(used_st.items()):
+        cfg = ctx.storage_cfg.get(st)
+        if not cfg:
+            continue
+        opts = [o.strip() for o in str(cfg.get("options") or "").split(",")]
+        if cfg.get("type") == "nfs" and "soft" in opts:
+            out.append(Finding("WARN", None, "", "", "storage",
+                               f"storage '{st}' mounted 'soft': NFS timeouts become guest I/O errors (filesystem "
+                               f"read-only, Windows disk errors, corrupt images); use 'hard'"))
+        entries = [(n, r) for (n, s), r in sorted(ctx.storage_res.items()) if s == st and r.get("status") == "available"]
+        entries = entries[:1] if storage_shared(ctx, st) else [(n, r) for n, r in entries if n in vm_nodes]
+        for n, r in entries:
+            p = 100.0 * (_int(r.get("disk")) or 0) / _int(r.get("maxdisk")) if _int(r.get("maxdisk")) else None
+            if p is None:
+                continue
+            node = "" if storage_shared(ctx, st) else n
+            text = f"storage '{st}' {p:.0f}% used: thin images grow, a full storage pauses VMs with io-error"
+            if p >= FULL_PCT:
+                out.append(Finding("ERROR", None, "", node, "storage", text))
+            elif args.max_usage and p > args.max_usage:
+                out.append(Finding("WARN", None, "", node, "storage", text))
+    return out
+
+
+def _run(cmd, timeout):
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "", f"timeout after {timeout}s"
+    except OSError as e:
+        return None, "", str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def check_images(backend, ctx, args):
+    """qemu-img on file storages mounted here: corrupt flag, backing chain, format; 'check' on stopped VMs."""
+    if not backend.local:
+        return [Finding("WARN", None, "", "", "image", "--images needs pvesh on a node: skipped")]
+    here = _local_node(backend)
+    jobs = []
+    for vm in ctx.selected:
+        for k, vol, o in drives(vm.conf):
+            sv = split_volid(vol)
+            cfg = ctx.storage_cfg.get(sv[0]) if sv else None
+            if is_cdrom(o) or k == "tpmstate0" or not cfg or cfg.get("type") not in FILE_STORAGE_TYPES:
+                continue
+            if storage_shared(ctx, sv[0]) or vm.node == here:
+                jobs.append((vm, k, vol, o, sv))
+
+    def run(job):
+        vm, k, vol, o, sv = job
+        res = []
+
+        def add(sev, detail):
+            res.append(Finding(sev, vm.vmid, vm.name, vm.node, "image", f"{k}: {detail}"))
+
+        rc, path, err = _run([args.pvesm, "path", vol], QEMU_IMG_TIMEOUT)
+        if rc != 0:
+            return res  # missing volume: reported by the volume check
+        path = path.strip()
+        rc, out, err = _run([args.qemu_img, "info", "-U", "--backing-chain", "--output=json", path], QEMU_IMG_TIMEOUT)
+        if rc != 0:
+            add("ERROR", f"qemu-img info failed: {short(err, 120)}")
+            return res
+        try:
+            chain = json.loads(out)
+            top = chain[0] if isinstance(chain, list) else chain
+        except (ValueError, IndexError):
+            add("WARN", "qemu-img info: unreadable output")
+            return res
+        want = o.get("format") or vol_ext(sv[1]) or "raw"
+        if top.get("format") and top["format"] != want:
+            add("WARN", f"image probes as {top['format']}, config uses {want}")
+        if ((top.get("format-specific") or {}).get("data") or {}).get("corrupt"):
+            add("ERROR", "qcow2 marked corrupt: QEMU refuses to write it, the VM stops or does not boot; "
+                         "'qemu-img check -r all' on a copy")
+        size = parse_size(o.get("size"))
+        if size and _int(top.get("virtual-size")) and size != int(top["virtual-size"]):
+            add("INFO", f"virtual size {fmt_size(int(top['virtual-size']))}, config size={o['size']}: "
+                        f"'qm disk rescan --vmid {vm.vmid}'")
+        if vm.status != "running" and top.get("format") == "qcow2":
+            rc, out, err = _run([args.qemu_img, "check", "-U", "--output=json", path], QEMU_CHECK_TIMEOUT)
+            try:
+                rep = json.loads(out) if out.strip() else {}
+            except ValueError:
+                rep = {}
+            if rc == 2 or _int(rep.get("corruptions")):
+                add("ERROR", f"qemu-img check: {rep.get('corruptions', '?')} corruption(s): guest data damaged; "
+                             f"repair a copy with 'qemu-img check -r all'")
+            elif rc == 3:
+                add("INFO", f"qemu-img check: {rep.get('leaks', '?')} leaked cluster(s), harmless")
+            elif rc != 0:
+                add("WARN", f"qemu-img check failed: {short(err, 120)}")
+        return res
+
+    out = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        for r in ex.map(run, jobs):
+            out += r
+    return out
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_check(backend, args):
+    now = time.time()
+    ctx = collect(backend, args)
+    findings = list(ctx.findings)
+    for vm in ctx.selected:
+        findings += check_vm(ctx, vm, args)
+    findings += check_cluster(ctx, args)
+    if args.log_since and "log" not in args.skip:
+        findings += scan_journals(backend, ctx, args, now)
+    if args.images and "image" not in args.skip:
+        findings += check_images(backend, ctx, args)
+    findings = [f for f in findings if f.check not in args.skip]
+    if args.quiet:
+        findings = [f for f in findings if f.severity != "INFO"]
+    findings.sort(key=lambda f: (SEVERITY_RANK[f.severity], f.vmid is not None, f.vmid or 0, f.node, f.check))
+    counts = severity_counts(findings)
+    running = sum(1 for v in ctx.selected if v.status == "running")
+    if args.json:
+        print(json.dumps({"summary": {"vms": len(ctx.selected), "running": running,
+                                      "config_source": ctx.config_source,
+                                      **{k.lower(): v for k, v in counts.items()}},
+                          "findings": [asdict(f) for f in findings]}, indent=2))
+    else:
+        if findings:
+            print_findings(findings, [("SEV", lambda f: f.severity),
+                                      ("VMID", lambda f: f.vmid if f.vmid is not None else "-"),
+                                      ("NAME", lambda f: f.name or "-"), ("NODE", lambda f: f.node or "cluster"),
+                                      ("CHECK", lambda f: f.check), ("DETAIL", lambda f: f.detail)])
+            print()
+        print(f"{len(ctx.selected)} VM(s), {running} running: {counts['ERROR']} error, {counts['WARN']} warn, "
+              f"{counts['INFO']} info")
+    return exit_code(counts, args.fail_on)
+
+
+def vm_row(vm):
+    c = vm.conf
+    order = boot_order(c) or []
+    boot = next((d for d in order if d in c), "-")
+    stores = sorted({st for k, _, st, _, o in vm_volumes(vm)
+                     if (DRIVE_RE.match(k) and not is_cdrom(o)) or k in SPECIAL_DRIVES})
+    return {"vmid": vm.vmid, "name": vm.name, "node": vm.node, "status": vm.status, "ostype": c.get("ostype", "other"),
+            "bios": c.get("bios", "seabios"), "machine": c.get("machine", "i440fx"), "cpu": cpu_type(c),
+            "boot": boot, "storages": stores, "agent": agent_enabled(c), "lock": vm.lock, "error": vm.error}
+
+
+def cmd_list(backend, args):
+    ctx = collect(backend, args, runtime=False)
+    rows = [vm_row(v) for v in ctx.selected]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    print_table(["VMID", "NAME", "NODE", "STATUS", "OSTYPE", "BIOS", "MACHINE", "CPU", "BOOT", "AGENT", "STORAGES"],
+                [[r["vmid"], r["name"] or "-", r["node"], r["status"] + (f" ({r['lock']})" if r["lock"] else ""),
+                  r["ostype"], r["bios"], r["machine"], r["cpu"], r["boot"], "yes" if r["agent"] else "no",
+                  ",".join(r["storages"]) or "-"] for r in rows])
+    for r in rows:
+        if r["error"]:
+            print(C.yellow(f"warning: {r['vmid']}: {r['error']}"), file=sys.stderr)
+    print(f"\n{len(rows)} VM(s)")
+    return 0
+
+
+def build_parser():
+    common = common_parser()
+    filt = argparse.ArgumentParser(add_help=False)
+    fg = filt.add_argument_group("filters (all VM configs are always read for cross-VM checks)")
+    fg.add_argument("guests", nargs="?", default="all", type=parse_idspec, metavar="GUESTS",
+                    help="100 | 100,101 | 200-210 | all")
+    fg.add_argument("--node", action="append", help="only VMs on this node (repeatable)")
+    fg.add_argument("--name", type=regex, help="regex on VM name")
+    fg.add_argument("--templates", action="store_true", help="include templates")
+    fg.add_argument("--config-source", choices=["auto", "files", "api"], default="auto",
+                    help="VM configs from /etc/pve files (fast, local backend) or API (default auto)")
+    fg.add_argument("--pve-dir", default="/etc/pve", help=argparse.SUPPRESS)
+    filt.set_defaults(type=None)
+
+    p = argparse.ArgumentParser(prog="pvevm", description=__doc__.splitlines()[0])
+    p.add_argument("--version", action="version", version=f"pvevm {VERSION}")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+    sub.required = True
+
+    sp = sub.add_parser("list", parents=[common, filt], help="ostype, firmware, machine, CPU, boot device per VM")
+    sp.add_argument("--json", action="store_true", help="JSON output")
+    sp.set_defaults(type=None)
+
+    sp = sub.add_parser("check", parents=[common, filt], help="audit VMs, exit 1 on findings",
+                        description="Checks: " + ", ".join(CHECKS) + ".")
+    sp.add_argument("--tasks-since", type=parse_age, default=parse_age("7d"),
+                    help="failed start/reboot/migrate tasks within (default 7d, 0=off)")
+    sp.add_argument("--log-since", type=parse_age, default=parse_age("24h"),
+                    help="scan node journals within (default 24h, 0=off): OOM kills, NFS timeouts, fencing")
+    sp.add_argument("--max-usage", type=float, default=85.0,
+                    help=f"warn above storage usage %% (default 85, 0=off; >= {FULL_PCT} is always ERROR)")
+    sp.add_argument("--no-agent", action="store_true", help="do not query guest agents")
+    sp.add_argument("--images", action="store_true",
+                    help="qemu-img info on every file-storage disk, qemu-img check on stopped VMs (node only)")
+    sp.add_argument("--pvesm", default="pvesm", help=argparse.SUPPRESS)
+    sp.add_argument("--qemu-img", default="qemu-img", help=argparse.SUPPRESS)
+    sp.add_argument("--skip", action="append", default=[], choices=CHECKS, metavar="CHECK",
+                    help="skip a check (repeatable): " + ", ".join(CHECKS))
+    sp.add_argument("--fail-on", choices=["warn", "error", "never"], default="warn",
+                    help="exit 1 threshold (default warn)")
+    sp.add_argument("-q", "--quiet", action="store_true", help="hide INFO findings")
+    sp.add_argument("--json", action="store_true", help="JSON output")
+    sp.set_defaults(type=None)
+    return p
+
+
+def main(argv=None):
+    return run_main(build_parser(), {"list": cmd_list, "check": cmd_check}, {"list", "check"}, "pvevm", argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
