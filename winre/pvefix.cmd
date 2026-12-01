@@ -15,6 +15,7 @@ if /i "%~d0"=="X:" goto :start
 copy /y "%~f0" "X:\pvefix.cmd" >nul || goto :start
 X:\pvefix.cmd %*
 :start
+echo pvefix v4, running from %~f0
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=diag"
