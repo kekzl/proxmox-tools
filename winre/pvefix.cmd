@@ -6,13 +6,13 @@ rem Usage: pvefix [diag|debug|undo|driver]   (default diag)
 rem   diag    read only: boot entry, crash dumps, vioscsi driver, recent packages, boot log
 rem   debug   no automatic repair, keep bluescreens on screen, boot log on
 rem   undo    revert debug
-rem   driver  add vioscsi from the virtio-win ISO to the installed Windows
+rem   driver  add vioscsi to the installed Windows: dism, copy vioscsi.sys, boot-start service
 rem Every mode loads vioscsi into WinRE, brings disks online and finds the Windows volume.
 rem WinRE has no findstr, find or more: cmd builtins, diskpart, bcdedit, reg and dism only.
 
 rem Drive letters: automount is off before the driver loads, so the existing CD letters never move.
 rem Volumes without a letter get P..V, the Windows volume gets W.
-echo pvefix v6, running from %~f0
+echo pvefix v7, running from %~f0
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=diag"
@@ -120,18 +120,54 @@ call :autoreboot 1
 echo debug settings reverted
 goto :end
 
+rem dism alone left vioscsi.sys missing: copy the file and register the boot-start service as the INF does
 :driver
 dism /image:%WIN%\ /add-driver /driver:"%INF%"
+for %%I in ("%INF%") do set "SRC=%%~dpI"
+if exist "%WIN%\Windows\System32\drivers\vioscsi.sys" echo vioscsi.sys present
+if not exist "%WIN%\Windows\System32\drivers\vioscsi.sys" copy /y "%SRC%vioscsi.sys" "%WIN%\Windows\System32\drivers\vioscsi.sys"
+if not exist "%WIN%\Windows\System32\drivers\vioscsi.sys" echo copy of vioscsi.sys FAILED
+call :hiveload
+if errorlevel 1 goto :end
+reg add "%SVC%" /v Type /t REG_DWORD /d 1 /f >nul
+reg add "%SVC%" /v Start /t REG_DWORD /d 0 /f >nul
+reg add "%SVC%" /v ErrorControl /t REG_DWORD /d 1 /f >nul
+reg add "%SVC%" /v Group /t REG_SZ /d "SCSI miniport" /f >nul
+reg add "%SVC%" /v ImagePath /t REG_EXPAND_SZ /d "System32\drivers\vioscsi.sys" /f >nul
+reg add "%SVC%\Parameters\PnpInterface" /v 5 /t REG_DWORD /d 1 /f >nul
+echo === after fix
+dir "%WIN%\Windows\System32\drivers\vioscsi.sys"
+reg query "%SVC%"
+reg query "%ENUM%" /s /f vioscsi /d
+reg unload HKLM\PVEFIX >nul
+echo now: wpeutil reboot
 goto :end
 
-:autoreboot
-reg load HKLM\PVEFIX "%WIN%\Windows\System32\config\SYSTEM" >nul || (echo reg load failed & exit /b 1)
+:hivereport
+reg query "%SVC%"
+reg query "%ENUM%" /s /f vioscsi /d
+reg unload HKLM\PVEFIX >nul
+exit /b 0
+
+rem load the offline SYSTEM hive as HKLM\PVEFIX; sets CS (current control set), SVC, ENUM
+:hiveload
+reg load HKLM\PVEFIX "%WIN%\Windows\System32\config\SYSTEM" >nul
+if errorlevel 1 (
+  echo reg load failed
+  exit /b 1
+)
 set "CS=1"
 for /f "tokens=1,3" %%A in ('reg query HKLM\PVEFIX\Select /v Current') do if /i "%%A"=="Current" set /a CS=%%B
-set "CS=00!CS!"
-set "CS=!CS:~-3!"
-reg add "HKLM\PVEFIX\ControlSet!CS!\Control\CrashControl" /v AutoReboot /t REG_DWORD /d %1 /f >nul
-echo AutoReboot=%1 in ControlSet!CS!
+if %CS% lss 10 (set "CS=00%CS%") else if %CS% lss 100 set "CS=0%CS%"
+set "SVC=HKLM\PVEFIX\ControlSet%CS%\Services\vioscsi"
+set "ENUM=HKLM\PVEFIX\ControlSet%CS%\Enum\PCI"
+exit /b 0
+
+:autoreboot
+call :hiveload
+if errorlevel 1 exit /b 1
+reg add "HKLM\PVEFIX\ControlSet%CS%\Control\CrashControl" /v AutoReboot /t REG_DWORD /d %1 /f >nul
+echo AutoReboot=%1 in ControlSet%CS%
 reg unload HKLM\PVEFIX >nul
 exit /b 0
 
@@ -145,6 +181,11 @@ if exist "%WIN%\Windows\MEMORY.DMP" (dir "%WIN%\Windows\MEMORY.DMP") else echo n
 echo === vioscsi in Windows
 if exist "%WIN%\Windows\System32\drivers\vioscsi.sys" (dir "%WIN%\Windows\System32\drivers\vioscsi.sys") else echo vioscsi.sys MISSING
 call :grep "dism /image:%WIN%\ /get-drivers /format:table" "vio" "Published Name"
+echo === vioscsi in driver store
+dir /b "%WIN%\Windows\System32\DriverStore\FileRepository\vioscsi*"
+echo === vioscsi service and devices bound to it
+call :hiveload
+if not errorlevel 1 call :hivereport
 echo === packages: pending or installed in 2026
 call :grep "dism /image:%WIN%\ /get-packages /format:table" "Pending" "/2026"
 echo === boot log, last 25 lines

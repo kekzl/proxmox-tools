@@ -321,7 +321,7 @@ WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: Win
 | `diag` (default) | read only: boot entry, crash dumps, vioscsi in Windows, packages pending or installed since November, last 25 boot log lines; report also in `<windows volume>\pvefix-report.txt` |
 | `debug` | `recoveryenabled no`, `bootstatuspolicy ignoreallfailures`, `bootlog yes`, CrashControl `AutoReboot 0`: the next boot shows the real error |
 | `undo` | reverts `debug` |
-| `driver` | `dism /add-driver` vioscsi into the installed Windows |
+| `driver` | `dism /add-driver` vioscsi, copies `vioscsi.sys` to `System32\drivers` if still missing, sets the `vioscsi` service to boot start (Type 1, Start 0, Group `SCSI miniport`, `PnpInterface\5`), shows the result |
 
 ## Development
 
