@@ -312,6 +312,7 @@ WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: Win
 | Step | Command |
 |---|---|
 | ISO on the VM's node | `genisoimage -quiet -J -r -V PVEFIX -o "$(pvesm path ISO-STORAGE:iso/pvefix.iso)" pvefix.cmd` |
+| or ISO on Linux/WSL2, then GUI upload | `winre/build-iso.sh [OUT.iso]`: genisoimage, mkisofs or xorrisofs; default WSL: Windows `Downloads\pvefix.iso`, else `./pvefix.iso`; fetches `pvefix.cmd` from GitHub when run alone; forces CRLF |
 | attach live (media change) | `qm set VMID --ide2 ISO-STORAGE:iso/pvefix.iso,media=cdrom`, virtio-win.iso on another CD drive |
 | in WinRE `cmd` | `D:\pvefix` (letter of the PVEFIX CD), arguments below |
 
