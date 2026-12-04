@@ -26,7 +26,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 # ==== shared:begin
 UPID_RE = re.compile(r"UPID:[^\s\"']+")
@@ -77,7 +77,7 @@ def regex(text):
     try:
         return re.compile(text)
     except re.error as e:
-        raise argparse.ArgumentTypeError(f"invalid regex '{text}': {e}")
+        raise argparse.ArgumentTypeError(f"invalid regex '{text}': {e}") from None
 
 
 def positive_int(text):
@@ -1047,7 +1047,7 @@ def check_vm(ctx, vm, args):
 
     # storage and volumes
     seen = set()
-    for k, vol, st, volname, o in vm_volumes(vm):
+    for k, vol, st, volname, _o in vm_volumes(vm):
         cfg = ctx.storage_cfg.get(st)
         what = "snippet" if not (DRIVE_RE.match(k) or k in SPECIAL_DRIVES) else "volume"
         if cfg is None:
@@ -1142,7 +1142,7 @@ def check_cluster(ctx, args):
         if g and g != "0":
             genids.setdefault(g.lower(), []).append(vm)
 
-    for (st, _), users in sorted(refs.items()):
+    for (_st, _), users in sorted(refs.items()):
         ids = sorted({vm.vmid for vm, _, _ in users})
         if len(ids) > 1:
             for vm, k, vol in users:
