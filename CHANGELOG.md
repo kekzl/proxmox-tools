@@ -2,11 +2,13 @@
 
 Releases are tagged `vYYYY.MM.N` and bundle the tools at the versions listed. Each tool keeps its own `VERSION` (`pvesnap --version`).
 
-## Unreleased
+## v2026.12.1 (2026-12-04)
 
 | Tool | Version | Change |
 |---|---|---|
-| `pvelint` | 0.1.0 | new: best practice check, 25 rules for guests, HA, backup jobs, access and cluster settings |
+| `pvelint` | 0.1.0 | new: best practice check, 25 rules for guests, HA, backup jobs, access and cluster settings (#30) |
+| others | - | unchanged since v2026.12.0 |
+| assets | - | the 7 tools, `pvefix.cmd`, `build-iso.sh`, `SHA256SUMS` |
 
 ## v2026.12.0 (2026-12-04)
 
