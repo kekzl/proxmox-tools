@@ -331,6 +331,8 @@ WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: Win
 | `lib/shared.py` | backends, parsing, output; embedded in every tool between `# ==== shared:` markers |
 | `scripts/sync-shared.sh` | re-embed `lib/shared.py` after editing it (a test fails on drift) |
 | `scripts/test.sh` | tests in Docker, python 3.9 + 3.13, installs `qemu-utils` for the `pverestore` tests |
+| `scripts/lint.sh` | ruff (correctness rules, `ruff.toml`) and shellcheck in Docker, also run by CI |
+| `CHANGELOG.md`, `CONTRIBUTING.md` | releases with tool versions; issue first, relicensing agreement for code |
 | `tests/fake_pvesh`, `tests/fake_pvesm` | API fakes backed by a JSON state file; volume allocation creates real images |
 
 ## License
