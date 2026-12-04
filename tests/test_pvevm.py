@@ -183,7 +183,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(V.cpu_type({}), "kvm64")
 
 
-class EndToEnd(StateCase):
+class VmCase(StateCase):
     tool = "pvevm"
 
     def fixture(self):
@@ -203,6 +203,8 @@ class EndToEnd(StateCase):
     def detail(self, data, vmid, check):
         return " | ".join(f["detail"] for f in data["findings"] if (f["vmid"] or 0) == vmid and f["check"] == check)
 
+
+class EndToEnd(VmCase):
     def test_check(self):
         rc, data, got = self.findings()
         self.assertEqual(rc, 1)
@@ -307,6 +309,294 @@ class EndToEnd(StateCase):
         rc, out, _ = self.run_cli("list", "--json", "--pve-dir", self.pve, "743")
         self.assertEqual(json.loads(out)[0]["storages"], ["local-lvm", "nfs"])
         self.assertEqual(json.loads(out)[0]["lock"], "backup")
+
+
+NODE_OF = {vmid: node for node, vmid in CONFS}
+
+
+class Checks(VmCase):
+    """README check rows not covered by EndToEnd: finding (severity, vmid, check) and threshold flags."""
+
+    def conf(self, vmid, **kv):
+        """Rewrites one VM's conf file: CONFS entry with kv applied, None deletes a key."""
+        node = NODE_OF[vmid]
+        kv = {k: v for k, v in dict(CONFS[(node, vmid)], **kv).items() if v is not None}
+        write_confs(self.pve, {(node, vmid): kv})
+
+    def edit(self, fn):
+        st = fixture()
+        fn(st)
+        self.write(st)
+
+    def vm(self, vmid, *argv, skip_storage=True):
+        """Findings of one VM (plus node-level ones), journal off."""
+        argv = (str(vmid), "--log-since", "0") + (("--skip", "storage") if skip_storage else ()) + argv
+        _, data, got = self.findings(*argv)
+        return got, " | ".join(f["detail"] for f in data["findings"])
+
+    def own(self, got, vmid=740):
+        return [g for g in got if g[1] == vmid]
+
+    def test_cpu_custom_unknown(self):
+        self.conf(740, cpu="custom-fast")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("ERROR", 740, "cpu")])
+        self.assertIn("custom CPU model custom-fast not defined on hv1: start fails", detail)
+        self.edit(lambda st: st["node_api"]["hv1"]["capabilities/qemu/cpu"].append({"name": "custom-fast"}))
+        self.assertEqual(self.vm(740)[0], [])
+
+    def test_machine_no_longer_supported(self):
+        self.conf(740, machine="pc-q35-7.2")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("ERROR", 740, "machine")])
+        self.assertIn("machine pc-q35-7.2 is no longer supported by QEMU on hv1", detail)
+        self.conf(740, machine="pc-q35-8.0")
+        self.assertEqual(self.vm(740)[0], [])
+
+    def test_disk_format_mismatch(self):
+        self.conf(740, scsi0=OK_DISK + ",format=raw")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("ERROR", 740, "disk")])
+        self.assertIn("scsi0: format=raw but the volume is .qcow2", detail)
+        self.conf(740, scsi0=OK_DISK + ",format=qcow2")
+        self.assertEqual(self.vm(740)[0], [])
+
+    def test_disk_cache_unsafe(self):
+        self.conf(740, scsi0=OK_DISK.replace("cache=none", "cache=unsafe"))
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "disk")])
+        self.assertIn("scsi0: cache=unsafe ignores guest flushes", detail)
+
+    def test_disk_io_uring_on_cifs_and_lvm(self):
+        def add(st):
+            st["storage_cfg"] += [{"storage": "smb", "type": "cifs", "content": "images"},
+                                  {"storage": "vg", "type": "lvm", "vgname": "vg"}]
+            st["resources"] += [{"type": "storage", "storage": "smb", "node": "hv1", "status": "available",
+                                 "shared": 1},
+                                {"type": "storage", "storage": "vg", "node": "hv1", "status": "available",
+                                 "shared": 0}]
+            st["content"]["*/smb"] = [{"volid": "smb:740/vm-740-disk-3.qcow2", "content": "images"}]
+            st["content"]["hv1/vg"] = [{"volid": "vg:vm-740-disk-4", "content": "images"}]
+        self.edit(add)
+        self.conf(740, scsi0=OK_DISK + ",aio=io_uring", scsi1="smb:740/vm-740-disk-3.qcow2,aio=io_uring,size=8G",
+                  scsi2="vg:vm-740-disk-4,aio=io_uring,size=8G")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "disk"), ("WARN", 740, "disk")])
+        self.assertIn("scsi1: aio=io_uring on cifs storage", detail)
+        self.assertIn("scsi2: aio=io_uring on lvm storage", detail)
+
+    def test_memory_node_ram_full(self):
+        self.edit(lambda st: st["resources"][0].update(mem=61 * GiB))
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 0, "memory")])
+        self.assertIn("node RAM 95% used: OOM killer kills the largest VM", detail)
+        self.edit(lambda st: st["resources"][0].update(mem=60 * GiB))
+        self.assertEqual(self.vm(740)[0], [])
+
+    def test_volume_and_snippet_missing(self):
+        self.conf(740, hookscript="local:snippets/missing.pl",
+                  cicustom="user=local:snippets/ci.yaml,network=local:snippets/hook.pl",
+                  ide2="nfs:iso/gone.iso,media=cdrom", efidisk0="nfs:740/vm-740-disk-9.qcow2,efitype=4m,size=528K")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("ERROR", 740, "snippet"), ("ERROR", 740, "snippet"), ("ERROR", 740, "volume"),
+                               ("ERROR", 740, "volume")])
+        self.assertIn("hookscript: local:snippets/missing.pl not found on storage local", detail)
+        self.assertIn("cicustom user: local:snippets/ci.yaml not found", detail)
+        self.assertIn("ide2: nfs:iso/gone.iso not found", detail)
+        self.assertIn("efidisk0: nfs:740/vm-740-disk-9.qcow2 not found", detail)
+        self.assertNotIn("hook.pl", detail)
+
+    def test_storage_unknown(self):
+        self.conf(740, scsi1="gone:740/vm-740-disk-5.raw,size=1G", hookscript="old:snippets/hook.pl")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("ERROR", 740, "snippet"), ("ERROR", 740, "volume")])
+        self.assertIn("scsi1: storage 'gone' does not exist: start fails", detail)
+        self.assertIn("hookscript: storage 'old' does not exist", detail)
+
+    def test_storage_disabled(self):
+        self.edit(lambda st: st["storage_cfg"][0].update(disable=1))
+        got, detail = self.vm(740, skip_storage=False)
+        self.assertEqual(self.own(got), [("ERROR", 740, "storage")])
+        self.assertIn("storage 'nfs' is disabled: start fails", detail)
+
+    def test_storage_not_active(self):
+        self.edit(lambda st: [r.update(status="unavailable") for r in st["resources"]
+                              if r.get("storage") == "nfs" and r["node"] == "hv1"])
+        got, detail = self.vm(740, skip_storage=False)
+        self.assertEqual(self.own(got), [("ERROR", 740, "storage")])
+        self.assertIn("storage 'nfs' not active on hv1 (status unavailable): start fails", detail)
+
+    def test_storage_usage(self):
+        def usage(*argv):
+            got, _ = self.vm(740, *argv, skip_storage=False)
+            return [g for g in got if g[1] == 0 and g[2] == "storage"]
+
+        self.edit(lambda st: st["storage_cfg"][0].update(options="vers=4.1"))
+        self.assertEqual(usage(), [("WARN", 0, "storage")])  # 90%
+        self.assertEqual(usage("--max-usage", "89"), [("WARN", 0, "storage")])
+        self.assertEqual(usage("--max-usage", "90"), [])
+        self.assertEqual(usage("--max-usage", "0"), [])
+
+        def full(st):
+            st["storage_cfg"][0]["options"] = "vers=4.1"
+            for r in st["resources"]:
+                if r.get("storage") == "nfs":
+                    r["disk"] = 95
+        self.edit(full)
+        for argv in ((), ("--max-usage", "0"), ("--max-usage", "99")):
+            self.assertEqual(usage(*argv), [("ERROR", 0, "storage")], argv)
+        _, detail = self.vm(740, skip_storage=False)
+        self.assertIn("storage 'nfs' 95% used: thin images grow", detail)
+
+    def test_owner_gone(self):
+        self.edit(lambda st: st["content"]["*/nfs"].extend(vols("740/vm-799-disk-0.qcow2")))
+        self.conf(740, scsi1="nfs:740/vm-799-disk-0.qcow2,size=1G")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("INFO", 740, "owner")])
+        self.assertIn("scsi1: nfs:740/vm-799-disk-0.qcow2 is named for VM 799 (gone): a new VM 799 claims it", detail)
+
+    def test_duplicate_uuid_and_vmgenid(self):
+        self.conf(746, smbios1="uuid=AAAA", vmgenid="G1")
+        self.conf(747, smbios1="uuid=aaaa", vmgenid="g1")  # template: not counted
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "duplicate"), ("WARN", 740, "duplicate")])
+        self.assertIn("SMBIOS UUID aaaa also on VM 746: Windows activation", detail)
+        self.assertIn("vmgenid g1 also on VM 746: Windows treats them as clones", detail)
+
+    def test_state_crashed(self):
+        for qmp in ("internal-error", "guest-panicked"):
+            self.edit(lambda st: st["qmp_status"].update({"740": qmp}))
+            got, detail = self.vm(740)
+            self.assertEqual(got, [("ERROR", 740, "state")], qmp)
+            self.assertIn(f"guest crashed (QEMU status {qmp})", detail)
+
+    def test_state_paused(self):
+        self.edit(lambda st: st["qmp_status"].update({"740": "paused"}))
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "state")])
+        self.assertIn("QEMU status paused without lock or task: 'qm resume 740'", detail)
+        self.edit(lambda st: (st["qmp_status"].update({"740": "paused"}),
+                              st["tasks"].append({"upid": "UPID:hv1:9", "type": "qmigrate", "id": "740", "node": "hv1",
+                                                  "starttime": NOW - 10})))
+        self.assertEqual(self.vm(740)[0], [])
+
+    def test_lock_running(self):
+        self.conf(740, lock="migrate")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "lock")])
+        self.assertIn("locked 'migrate' without running task: stale? 'qm unlock 740' on hv1", detail)
+        self.edit(lambda st: st["tasks"].append({"upid": "UPID:hv1:9", "type": "qmigrate", "id": "740",
+                                                 "node": "hv1", "starttime": NOW - 10}))
+        self.assertEqual(self.vm(740)[0], [])
+
+    def test_ostype_windows_guest_on_linux_ostype(self):
+        self.conf(740, ostype="l26")
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "ostype")])
+        self.assertIn("guest runs Windows 11 Pro but ostype is l26: no Hyper-V enlightenments", detail)
+
+    def test_no_agent(self):
+        self.assertIn(("WARN", 745, "agent"), self.vm(745)[0])
+        self.write(dict(self.read(), calls=[]))
+        got, _ = self.vm(745, "--no-agent")
+        self.assertNotIn(("WARN", 745, "agent"), got)
+        self.assertFalse([c for c in self.calls("get") if "/agent/" in c[1]])
+
+    def test_pending_not_boot_relevant(self):
+        self.conf(740, PENDING={"onboot": "1", "delete": "description"})
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("INFO", 740, "pending")])
+        self.assertIn("pending changes apply at next start: description, onboot", detail)
+
+    def test_ha_fence_and_recovery(self):
+        for state in ("fence", "recovery"):
+            self.edit(lambda st: st["ha_status"].append({"sid": "vm:740", "type": "service", "state": state,
+                                                         "node": "hv1"}))
+            got, detail = self.vm(740)
+            self.assertEqual(got, [("WARN", 740, "ha")], state)
+            self.assertIn(f"HA state {state}: its node failed", detail)
+
+    def test_task_other_failures(self):
+        def task(n, typ, status):
+            return {"upid": f"UPID:hv1:{n}", "type": typ, "id": "740", "node": "hv1", "starttime": NOW - 600 - n,
+                    "endtime": NOW - 590 - n, "status": status}
+        self.edit(lambda st: st["tasks"].extend([
+            task(4, "qmreboot", "VM quit/powerdown failed"), task(5, "qmigrate", "migration aborted"),
+            task(6, "qmigrate", "migration aborted"), task(7, "qmshutdown", "OK"), task(8, "qmstart", "WARNINGS: 1"),
+            task(9, "vzdump", "job errors")]))
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "task"), ("WARN", 740, "task")])
+        self.assertIn("qmigrate failed 2x in 7d", detail)
+        self.assertIn("qmreboot failed 1x in 7d", detail)
+        self.assertIn("on hv1: VM quit/powerdown failed", detail)
+        self.assertEqual(self.vm(740, "--tasks-since", "0")[0], [])
+
+    def test_tasks_since(self):
+        self.assertEqual(self.vm(740)[0], [])  # qmstart failure 30d ago
+        got, detail = self.vm(740, "--tasks-since", "31d")
+        self.assertEqual(got, [("WARN", 740, "task")])  # running VM: WARN, not ERROR
+        self.assertIn("qmstart failed 1x in 31d", detail)
+        self.assertIn("old failure", detail)
+
+    def test_log_patterns(self):
+        lines = ["Dec 01 10:00:00 hv1 watchdog-mux[812]: client watchdog expired - disable watchdog updates",
+                 "Dec 01 10:01:00 hv1 kernel: kvm[4321]: segfault at 0 ip 0000 sp 0000 error 4",
+                 "Dec 01 10:02:00 hv1 kernel: NFS: state manager: check lease failed on NFSv4 server 10.0.0.5 "
+                 "with error 13",
+                 "Dec 01 10:03:00 hv1 kernel: nfs4_reclaim_open_state: Lock reclaim failed!",
+                 "Dec 01 10:04:00 hv1 kernel: INFO: task kvm:4321 blocked for more than 120 seconds.",
+                 "Dec 01 10:05:00 hv1 kernel: INFO: task kvm:4322 blocked for more than 120 seconds."]
+        self.edit(lambda st: st["node_api"]["hv1"].update(journal=lines))
+        _, data, got = self.findings("740", "--skip", "storage")
+        self.assertEqual(got, [("ERROR", 0, "log"), ("ERROR", 0, "log"), ("WARN", 0, "log"), ("WARN", 0, "log"),
+                               ("WARN", 0, "log")])
+        detail = self.detail(data, 0, "log")
+        self.assertIn("HA watchdog expired: node fenced", detail)
+        self.assertIn("QEMU process crashed (segfault)", detail)
+        self.assertIn("NFSv4 lease/state recovery failed on server 10.0.0.5", detail)
+        self.assertIn("NFSv4 lock reclaim failed", detail)
+        self.assertIn("kvm hung on I/O (kernel hung-task warning): storage stall: 2x since", detail)
+        self.assertEqual([f["node"] for f in data["findings"]], ["hv1"] * 5)
+
+    def test_log_since(self):
+        self.findings("740", "--skip", "storage", "--log-since", "7d")
+        since = [int(c[2]["since"]) for c in self.calls("get") if c[1] == "/nodes/hv1/journal"]
+        self.assertEqual(len(since), 1)
+        self.assertLess(abs(since[0] - (NOW - 7 * 86400)), 120)
+
+    def test_fetch_config_unreadable(self):
+        os.remove(os.path.join(self.pve, "nodes", "hv1", "qemu-server", "740.conf"))
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("ERROR", 740, "fetch")])
+        self.assertIn("config: ", detail)
+
+    def test_fetch_status_unreadable(self):
+        self.edit(lambda st: st.update(errors={"/nodes/hv1/qemu/740/status/current": "got timeout"}))
+        got, detail = self.vm(740)
+        self.assertEqual(got, [("WARN", 740, "fetch")])
+        self.assertIn("status: pvesh get /nodes/hv1/qemu/740/status/current: got timeout", detail)
+
+    def test_images_fake_qemu_img(self):
+        script = os.path.join(self.tmp.name, "qemu-img")
+
+        def run(fmt, check_rc=0, check_out="{}"):
+            with open(script, "w") as f:
+                f.write("#!/bin/sh\nif [ \"$1\" = info ]; then\n"
+                        f"  echo '[{{\"format\": \"{fmt}\", \"virtual-size\": {GiB}}}]'\n  exit 0\nfi\n"
+                        f"echo '{check_out}'\nexit {check_rc}\n")
+            os.chmod(script, 0o755)
+            _, data, _ = self.findings("741", "--log-since", "0", "--images", "--pvesm", FAKE_PVESM,
+                                       "--qemu-img", script)
+            return [(f["severity"], f["detail"]) for f in data["findings"] if f["check"] == "image"]
+
+        self.edit(lambda st: st.update(volpaths={"nfs:741/vm-741-disk-0.qcow2": "/vms/vm-741-disk-0.qcow2"}))
+        self.assertEqual(run("raw"), [("WARN", "virtio0: image probes as raw, config uses qcow2")])
+        self.assertEqual(run("qcow2"), [])
+        got = run("qcow2", 2, '{"corruptions": 3}')
+        self.assertEqual([s for s, _ in got], ["ERROR"])
+        self.assertIn("virtio0: qemu-img check: 3 corruption(s)", got[0][1])
+        self.assertEqual(run("qcow2", 3, '{"leaks": 5}'),
+                         [("INFO", "virtio0: qemu-img check: 5 leaked cluster(s), harmless")])
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img not installed")

@@ -131,5 +131,163 @@ class EndToEnd(StateCase):
         self.assertIn(200, [g["vmid"] for g in json.loads(out)])
 
 
+def clean_fixture():
+    res = [{"type": "node", "node": "hv1", "status": "online"},
+           {"type": "storage", "node": "hv1", "storage": "pbs", "shared": 1, "status": "available",
+            "content": "backup", "disk": 10 * GiB, "maxdisk": 100 * GiB},
+           {"type": "qemu", "vmid": 100, "node": "hv1", "name": "web"},
+           {"type": "lxc", "vmid": 101, "node": "hv1", "name": "dns"},
+           {"type": "qemu", "vmid": 200, "node": "hv1", "name": "tpl", "template": 1}]
+    return {"resources": res,
+            "content": {"*/pbs": [bk("pbs", 100, 2 * DAY), bk("pbs", 100, H), bk("pbs", 101, H)]},
+            "not_backed_up": [], "backup_jobs": [{"id": "backup-1", "enabled": 1}], "node_tasks": {"hv1": []}}
+
+
+class Checks(StateCase):
+    """One test per README check row: finding (severity, vmid, check) and its threshold flag."""
+
+    tool = "pvebackup"
+
+    def fixture(self):
+        return clean_fixture()
+
+    def edit(self, fn):
+        st = clean_fixture()
+        fn(st)
+        self.write(st)
+
+    def backups(self, *entries):
+        self.edit(lambda st: st["content"].update({"*/pbs": list(entries)}))
+
+    def task(self, age, end_age=None, vmid="100", status="ERROR: backup write failed"):
+        end = NOW - (age if end_age is None else end_age) + 60
+        return {"type": "vzdump", "status": status, "starttime": NOW - age, "endtime": end, "id": vmid}
+
+    def findings(self, *argv):
+        rc, out, err = self.run_cli("check", "--json", *argv)
+        self.assertIn(rc, (0, 1), err)
+        data = json.loads(out)["findings"]
+        self.assertEqual(rc, 1 if any(f["severity"] != "INFO" for f in data) else 0)
+        return sorted((f["severity"], f["vmid"] or 0, f["check"]) for f in data), " | ".join(f["detail"] for f in data)
+
+    def test_clean(self):
+        self.assertEqual(self.findings()[0], [])
+
+    def test_none(self):
+        self.backups(bk("pbs", 100, H))
+        got, detail = self.findings()
+        self.assertEqual(got, [("ERROR", 101, "none")])
+        self.assertIn("in a backup job but no backup on any scanned storage", detail)
+
+    def test_verify_latest_failed(self):
+        self.backups(bk("pbs", 100, 2 * DAY, "ok"), bk("pbs", 100, H, "failed"), bk("pbs", 101, H))
+        got, detail = self.findings()
+        self.assertEqual(got, [("ERROR", 100, "verify")])
+        self.assertIn(f"latest backup failed verification: pbs:backup/vm/100/{NOW - H}", detail)
+
+    def test_verify_older_failed(self):
+        self.backups(bk("pbs", 100, 3 * DAY, "failed"), bk("pbs", 100, 2 * DAY, "failed"), bk("pbs", 100, H, "ok"),
+                     bk("pbs", 101, H))
+        got, detail = self.findings()
+        self.assertEqual(got, [("WARN", 100, "verify")])
+        self.assertEqual(detail, "2 older backup(s) failed verification")
+
+    def test_nojob(self):
+        self.edit(lambda st: st.update(not_backed_up=[{"vmid": 101, "type": "lxc"}]))
+        got, detail = self.findings()
+        self.assertEqual(got, [("WARN", 101, "nojob")])
+        self.assertIn("not in any backup job, last backup 1h old", detail)
+        self.edit(lambda st: (st.update(not_backed_up=[{"vmid": 101}]), st["content"]["*/pbs"].pop()))
+        self.assertEqual(self.findings()[0], [("WARN", 101, "nojob")])  # no backup, no job: no 'none' ERROR
+
+    def test_age(self):
+        self.backups(bk("pbs", 100, 30 * H), bk("pbs", 101, 25 * H))
+        got, detail = self.findings()
+        self.assertEqual(got, [("WARN", 100, "age")])
+        self.assertIn("last backup 30h old (> 26h)", detail)
+        self.assertEqual(self.findings("--max-age", "31h")[0], [])
+        self.assertEqual(self.findings("--max-age", "0")[0], [])
+        self.assertEqual(self.findings("--max-age", "24h")[0], [("WARN", 100, "age"), ("WARN", 101, "age")])
+
+    def test_count(self):
+        self.assertEqual(self.findings("--min-count", "1")[0], [])
+        got, detail = self.findings("--min-count", "2")
+        self.assertEqual(got, [("WARN", 101, "count")])
+        self.assertEqual(detail, "1 backup(s) (< 2)")
+        self.assertEqual(self.findings("--min-count", "3")[0], [("WARN", 100, "count"), ("WARN", 101, "count")])
+
+    def test_failed(self):
+        self.edit(lambda st: st["node_tasks"]["hv1"].append(self.task(30 * 60)))
+        got, detail = self.findings()
+        self.assertEqual(got, [("WARN", 100, "failed")])
+        self.assertIn("vzdump on hv1 at ", detail)
+        self.assertIn(": ERROR: backup write failed", detail)
+        self.assertNotIn("newer backup exists", detail)
+        self.assertEqual(self.findings("--failed-since", "20m")[0], [])
+        self.assertEqual(self.findings("--failed-since", "0")[0], [])
+
+    def test_failed_with_newer_backup(self):
+        self.edit(lambda st: st["node_tasks"]["hv1"].append(self.task(3 * DAY)))
+        got, detail = self.findings()
+        self.assertEqual(got, [("INFO", 100, "failed")])
+        self.assertIn("newer backup exists", detail)
+        self.assertEqual(self.findings("--failed-since", "2d")[0], [])
+        self.assertEqual(self.findings("-q")[0], [])
+
+    def test_failed_ignores_ok_and_warnings(self):
+        self.edit(lambda st: st["node_tasks"]["hv1"].extend([
+            self.task(30 * 60, status="OK"), self.task(30 * 60, status="WARNINGS: 1"),
+            dict(self.task(30 * 60), endtime=None)]))
+        self.assertEqual(self.findings()[0], [])
+
+    def test_usage(self):
+        self.edit(lambda st: st["resources"][1].update(disk=90 * GiB))
+        got, detail = self.findings()
+        self.assertEqual(got, [("WARN", 0, "usage")])
+        self.assertEqual(detail, "storage pbs 90% full (90.0 GiB / 100.0 GiB)")
+        self.assertEqual(self.findings("--max-usage", "90")[0], [])
+        self.assertEqual(self.findings("--max-usage", "0")[0], [])
+        self.assertEqual(self.findings("--max-usage", "89")[0], [("WARN", 0, "usage")])
+
+    def test_scan_not_listable(self):
+        self.edit(lambda st: st["content"].clear())
+        got, detail = self.findings()
+        self.assertEqual(got, [("ERROR", 100, "none"), ("ERROR", 101, "none"), ("WARN", 0, "scan")])
+        self.assertIn("cannot list pbs on hv1: ", detail)
+
+    def test_scan_unavailable(self):
+        self.edit(lambda st: st["resources"][1].update(status="unknown"))
+        got, detail = self.findings("-q")
+        self.assertEqual(got, [("ERROR", 100, "none"), ("ERROR", 101, "none")])
+        got, detail = self.findings()
+        self.assertIn(("INFO", 0, "scan"), got)
+        self.assertIn("shared storage pbs not available on any node, its backups are not counted", detail)
+        self.assertFalse([c for c in self.calls("get") if "/storage/pbs/content" in c[1]])
+
+    def test_jobs_disabled(self):
+        self.edit(lambda st: st["backup_jobs"].append({"id": "backup-2", "enabled": 0, "schedule": "sun 01:00"}))
+        got, detail = self.findings()
+        self.assertEqual(got, [("INFO", 0, "jobs")])
+        self.assertEqual(detail, "backup job backup-2 disabled (sun 01:00)")
+
+    def test_deleted_guest(self):
+        self.edit(lambda st: st["content"]["*/pbs"].extend([bk("pbs", 900, 30 * DAY, size_gib=3),
+                                                            bk("pbs", 900, 20 * DAY, size_gib=1)]))
+        got, detail = self.findings()
+        self.assertEqual(got, [("INFO", 900, "deleted-guest")])
+        self.assertIn("2 backup(s), 4.0 GiB, guest no longer exists", detail)
+        for argv in (["100"], ["all"], ["--node", "hv1"], ["--type", "qemu"], ["--name", "."]):
+            got, _ = self.findings(*argv)
+            self.assertEqual(got, [] if argv != ["all"] else [("INFO", 900, "deleted-guest")], argv)
+
+    def test_templates(self):
+        got, _ = self.findings("--templates")
+        self.assertEqual(got, [("ERROR", 200, "none")])
+        self.edit(lambda st: st["content"]["*/pbs"].append(bk("pbs", 200, 40 * DAY)))
+        self.assertEqual(self.findings()[0], [])
+        self.assertEqual(self.findings("--templates")[0], [("WARN", 200, "age")])
+        self.assertEqual(self.findings("200")[0], [])
+
+
 if __name__ == "__main__":
     unittest.main()
