@@ -2,6 +2,12 @@
 
 Releases are tagged `vYYYY.MM.N` and bundle the tools at the versions listed. Each tool keeps its own `VERSION` (`pvesnap --version`).
 
+## Unreleased
+
+| Tool | Version | Change |
+|---|---|---|
+| `pvelint` | 0.1.0 | new: best practice check, 25 rules for guests, HA, backup jobs, access and cluster settings |
+
 ## v2026.12.0 (2026-12-04)
 
 | Tool | Version | Change |

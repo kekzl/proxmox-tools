@@ -1,0 +1,958 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Raphael Friedmann
+"""pvelint - check a Proxmox VE cluster against best practices: guest hardware, HA, backups, access, cluster.
+
+Every finding names the rule, the reason and the fix. Read only. Runs on a PVE node via pvesh,
+or remotely via API token. Exit 1 on findings, for cron/monitoring.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+
+VERSION = "0.1.0"
+
+# ==== shared:begin
+UPID_RE = re.compile(r"UPID:[^\s\"']+")
+SEVERITY_RANK = {"ERROR": 0, "WARN": 1, "INFO": 2}
+AGE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y": 31536000}
+
+
+class PveError(Exception):
+    """Fatal or per-item error with a user-facing message."""
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_age(text):
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhdwy]?)\s*", str(text))
+    if not m:
+        raise argparse.ArgumentTypeError(f"invalid age '{text}' (examples: 30d, 12h, 2w, 90m)")
+    return int(float(m.group(1)) * AGE_UNITS[m.group(2) or "d"])
+
+
+def parse_idspec(text):
+    """'all' -> None, '100,105,200-210' -> set of vmids."""
+    if text in ("all", "*"):
+        return None
+    ids = set()
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            raise argparse.ArgumentTypeError(f"invalid guest spec '{part}' (examples: 100, 100,101, 200-210, all)")
+        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+        if b < a or b - a > 1000000:
+            raise argparse.ArgumentTypeError(f"invalid range '{part}'")
+        ids.update(range(a, b + 1))
+    if not ids:
+        raise argparse.ArgumentTypeError("empty guest spec")
+    return ids
+
+
+def regex(text):
+    try:
+        return re.compile(text)
+    except re.error as e:
+        raise argparse.ArgumentTypeError(f"invalid regex '{text}': {e}") from None
+
+
+def positive_int(text):
+    v = _int(text)
+    if v is None or v < 1:
+        raise argparse.ArgumentTypeError(f"expected integer >= 1, got '{text}'")
+    return v
+
+
+def fmt_age(sec):
+    if sec is None:
+        return "?"
+    sec = max(0, int(sec))
+    if sec >= 172800:
+        return f"{sec // 86400}d"
+    if sec >= 3600:
+        return f"{sec // 3600}h"
+    return f"{sec // 60}m"
+
+
+def fmt_time(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "-"
+
+
+def fmt_size(n):
+    if n is None:
+        return "?"
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def short(text, n=50):
+    line = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    return line if len(line) <= n else line[: n - 3] + "..."
+
+
+class C:
+    on = False
+
+    @classmethod
+    def wrap(cls, code, s):
+        return f"\033[{code}m{s}\033[0m" if cls.on and s else s
+
+    @classmethod
+    def red(cls, s):
+        return cls.wrap("31", s)
+
+    @classmethod
+    def yellow(cls, s):
+        return cls.wrap("33", s)
+
+    @classmethod
+    def green(cls, s):
+        return cls.wrap("32", s)
+
+    @classmethod
+    def dim(cls, s):
+        return cls.wrap("2", s)
+
+    @classmethod
+    def bold(cls, s):
+        return cls.wrap("1", s)
+
+
+SEV_COLOR = {"ERROR": C.red, "WARN": C.yellow, "INFO": C.dim}
+
+
+def print_table(headers, rows, colorize=None):
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(str(cell)))
+    last = len(headers) - 1
+    print("  ".join(h if i == last else h.ljust(widths[i]) for i, h in enumerate(headers)))
+    for r in rows:
+        cells = []
+        for i, cell in enumerate(r):
+            s = str(cell) if i == last else str(cell).ljust(widths[i])
+            cells.append(colorize(i, str(cell), s) if colorize else s)
+        print("  ".join(cells).rstrip())
+
+
+def print_findings(findings, columns):
+    """columns: list of (header, getter); first column must be severity."""
+    rows = [[get(f) for _, get in columns] for f in findings]
+    print_table([h for h, _ in columns], rows, colorize=lambda i, raw, s: SEV_COLOR[raw](s) if i == 0 else s)
+
+
+def severity_counts(findings):
+    return {k: sum(1 for f in findings if f.severity == k) for k in SEVERITY_RANK}
+
+
+def exit_code(counts, fail_on):
+    if fail_on == "never":
+        return 0
+    return 1 if counts["ERROR"] or (fail_on == "warn" and counts["WARN"]) else 0
+
+
+class PveshBackend:
+    """Local node: pvesh proxies calls to other cluster nodes itself."""
+
+    local = True
+
+    def __init__(self, binary="pvesh"):
+        self.binary = binary
+
+    def seg(self, text):
+        return text
+
+    def _run(self, method, path, params):
+        cmd = [self.binary, method, path, "--output-format", "json"]
+        for k, v in params.items():
+            cmd += ["--" + k, str(v)]
+        try:
+            # own session: Ctrl-C must not kill a running pvesh worker mid-task
+            # no tty on stdin: pvesh would tcsetpgrp it for a worker, which fails outside the tty's session
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, start_new_session=True)
+        except OSError as e:
+            raise PveError(f"cannot run {self.binary}: {e}") from e
+        if p.returncode != 0:
+            msg = " | ".join(l.strip() for l in (p.stderr or p.stdout).strip().splitlines() if l.strip())
+            raise PveError(f"pvesh {method} {path}: {msg or 'exit code ' + str(p.returncode)}")
+        return p.stdout
+
+    def get(self, path, **params):
+        out = self._run("get", path, params).strip()
+        if not out:
+            return None
+        try:
+            return json.loads(out)
+        except ValueError as e:
+            raise PveError(f"pvesh get {path}: invalid JSON: {e}") from e
+
+    def delete(self, path, **params):
+        m = UPID_RE.search(self._run("delete", path, params))
+        return m.group(0) if m else None
+
+    def set(self, path, **params):
+        m = UPID_RE.search(self._run("set", path, params))
+        return m.group(0) if m else None
+
+    def create(self, path, **params):
+        """POST: returns the decoded result, a UPID or a volume id.
+
+        The result is the last line: PVE prints tool output in front of it (qemu-img 'Formatting ...' on alloc).
+        """
+        lines = [l for l in self._run("create", path, params).splitlines() if l.strip()]
+        if not lines:
+            return None
+        try:
+            return json.loads(lines[-1])
+        except ValueError:
+            return lines[-1].strip()
+
+
+class ApiBackend:
+    """Remote: https://host:8006 with an API token (USER@REALM!ID=SECRET)."""
+
+    local = False
+
+    def __init__(self, url, token, verify=True):
+        if "://" not in url:
+            url = "https://" + url
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.port:
+            host = parsed.hostname or ""
+            host = f"[{host}]" if ":" in host else host  # IPv6 literal
+            parsed = parsed._replace(netloc=host + ":8006")
+        self.base = f"{parsed.scheme}://{parsed.netloc}/api2/json"
+        token = token.strip()
+        if token.startswith("PVEAPIToken="):
+            token = token[len("PVEAPIToken="):]
+        self.headers = {"Authorization": "PVEAPIToken=" + token, "Accept": "application/json"}
+        self.ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+
+    def seg(self, text):
+        """Encode one path segment that may contain '/' (volume ids)."""
+        return urllib.parse.quote(text, safe=":")
+
+    def _req(self, method, path, params):
+        url = self.base + urllib.parse.quote(path, safe="/%:")
+        data, headers = None, dict(self.headers)
+        q = urllib.parse.urlencode(params)
+        if method in ("PUT", "POST"):
+            data = q.encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif q:
+            url += "?" + q
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=120) as r:
+                return json.load(r).get("data")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace").strip()
+            raise PveError(f"{method} {path}: HTTP {e.code} {e.reason} {body}".strip()) from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise PveError(f"{method} {path}: {e}") from e
+
+    def get(self, path, **params):
+        return self._req("GET", path, params)
+
+    def delete(self, path, **params):
+        m = UPID_RE.search(str(self._req("DELETE", path, params) or ""))
+        return m.group(0) if m else None
+
+    def set(self, path, **params):
+        m = UPID_RE.search(str(self._req("PUT", path, params) or ""))
+        return m.group(0) if m else None
+
+    def create(self, path, **params):
+        return self._req("POST", path, params)
+
+
+def make_backend(args):
+    if args.api_url:
+        if not args.token:
+            raise PveError("--api-url needs --token or PVE_TOKEN")
+        return ApiBackend(args.api_url, args.token, verify=not args.insecure)
+    if shutil.which(args.pvesh) or os.path.isfile(args.pvesh):
+        return PveshBackend(args.pvesh)
+    raise PveError("pvesh not found: run on a Proxmox VE node or set --api-url/--token (env PVE_API_URL, PVE_TOKEN)")
+
+
+def wait_task(backend, upid, timeout):
+    """Polls a task until it stops; returns '' or ' [WARNINGS: n]', raises on failure."""
+    node = upid.split(":")[1]
+    path = f"/nodes/{node}/tasks/{upid}"
+    deadline = time.monotonic() + timeout
+    delay, errors = 0.5, 0
+    while True:
+        try:
+            st = backend.get(path + "/status") or {}
+            errors = 0
+        except PveError:
+            # pveproxy restart or network blip: 5 consecutive poll errors are fatal, the task keeps running
+            errors += 1
+            if errors >= 5 or time.monotonic() > deadline:
+                raise
+            st = {}
+        if st.get("status") == "stopped":
+            break
+        if time.monotonic() > deadline:
+            raise PveError(f"task still running after {timeout}s, guest/volume stays locked until it ends: {upid}")
+        time.sleep(delay)
+        delay = min(delay * 1.5, 5)
+    es = str(st.get("exitstatus", ""))
+    if es == "OK":
+        return ""
+    if es.startswith("WARNINGS"):
+        return f" [{es}]"
+    tail = ""
+    try:
+        log = backend.get(path + "/log", limit=1000) or []
+        lines = [str(e.get("t", "")) for e in log if e.get("t")][-5:]
+        tail = (" | " + " | ".join(lines)) if lines else ""
+    except PveError:
+        pass
+    raise PveError(f"task failed: {es}{tail}")
+
+
+class Stopper:
+    """SIGINT: first press stops after the running operation, second aborts."""
+
+    def __init__(self):
+        self.stop = False
+        self.old = None
+
+    def __call__(self, signum, frame):
+        if self.stop:
+            raise KeyboardInterrupt
+        self.stop = True
+        print("\nstopping after the running operation(s), Ctrl-C again aborts", file=sys.stderr, flush=True)
+
+    def __enter__(self):
+        self.old = signal.signal(signal.SIGINT, self)
+        return self
+
+    def __exit__(self, *exc):
+        signal.signal(signal.SIGINT, self.old)
+        return False
+
+
+def confirm(args):
+    """True if execution may proceed (--yes or interactive y)."""
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        raise PveError("stdin is not a terminal: pass --yes to confirm")
+    try:
+        return input("proceed? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        print()
+        return False
+
+
+def common_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    conn = common.add_argument_group("connection (default: local pvesh)")
+    conn.add_argument("--api-url", default=os.environ.get("PVE_API_URL"),
+                      help="remote API, e.g. https://pve1:8006 (env PVE_API_URL)")
+    conn.add_argument("--token", default=os.environ.get("PVE_TOKEN"),
+                      help="API token USER@REALM!ID=SECRET (env PVE_TOKEN)")
+    conn.add_argument("--insecure", action="store_true",
+                      default=os.environ.get("PVE_INSECURE", "") not in ("", "0"),
+                      help="skip TLS verification (env PVE_INSECURE=1)")
+    conn.add_argument("--pvesh", default="pvesh", help="pvesh binary (default: pvesh)")
+    common.add_argument("-j", "--jobs", type=positive_int, default=8, help="parallel API reads (default 8)")
+    common.add_argument("--no-color", action="store_true", help="no ANSI colors (also env NO_COLOR)")
+    return common
+
+
+def filter_parser():
+    filt = argparse.ArgumentParser(add_help=False)
+    fg = filt.add_argument_group("guest filters")
+    fg.add_argument("--node", action="append", help="only this node (repeatable)")
+    fg.add_argument("--type", choices=["qemu", "lxc"], help="only VMs or containers")
+    fg.add_argument("--name", type=regex, help="regex on guest name")
+    return filt
+
+
+def guest_filtered(args, vmid, node, gtype, name):
+    """True if the guest passes GUESTS/--node/--type/--name."""
+    if getattr(args, "guests", None) is not None and vmid not in args.guests:
+        return False
+    if args.node and node not in args.node:
+        return False
+    if args.type and gtype != args.type:
+        return False
+    return not (args.name and not args.name.search(name or ""))
+
+
+def run_main(parser, commands, readonly, prog, argv=None):
+    args = parser.parse_args(argv)
+    C.on = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+    if args.cmd in readonly and hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        return commands[args.cmd](make_backend(args), args)
+    except PveError as e:
+        print(f"{prog}: error: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+# ==== shared:end
+
+
+# rule -> (severity, applies to, why)
+RULES = {
+    "scsihw": ("WARN", "VM", "SCSI disks on an emulated controller (lsi, megasas, pvscsi): slow, no iothread, "
+                             "no multiqueue; use virtio-scsi-single"),
+    "bus": ("WARN", "VM", "disk on IDE or SATA: fully emulated controller (IDE: one request at a time), no "
+                          "iothread or multiqueue; use SCSI on virtio-scsi-single "
+                          "(Windows: install vioscsi first)"),
+    "iothread": ("INFO", "VM", "virtio disk without iothread=1: disk I/O shares the main QEMU thread with emulation"),
+    "iothread-pci": ("INFO", "VM", "iothread=1 on virtio-scsi-pci: one controller for all disks, the option has "
+                                   "no effect; use virtio-scsi-single"),
+    "discard": ("INFO", "VM", "disk on thin storage without discard=on: space the guest frees is never returned"),
+    "agent": ("INFO", "VM", "guest agent off: backups without fs-freeze (crash-consistent), no clean shutdown "
+                            "via agent, no IPs in the GUI"),
+    "nic": ("INFO", "VM", "emulated NIC model (e1000, rtl8139, vmxnet3): more CPU per packet than virtio"),
+    "cpu": ("WARN", "VM", "CPU type kvm64/qemu64 or older: no AES-NI, SSE4.2, AVX; use x86-64-v2-AES (or v3) for "
+                          "mixed clusters, host for one CPU model"),
+    "numa": ("INFO", "VM", "more than one socket without numa: 1: guest memory placement ignores host NUMA nodes"),
+    "ostype": ("INFO", "VM", "ostype unset or 'other': no OS specific defaults (Windows: Hyper-V enlightenments)"),
+    "iso": ("WARN", "VM", "ISO attached from node-local storage: migration and HA recovery fail"),
+    "privileged": ("WARN", "CT", "privileged container: root inside is root on the host"),
+    "ha-local": ("WARN", "guest", "HA guest with a disk on node-local storage and no replication: HA cannot "
+                                  "start it on another node"),
+    "ha-replica": ("INFO", "guest", "HA guest on node-local storage with replication: recovery starts from the last "
+                                    "replica, newer writes are lost"),
+    "no-backup": ("INFO", "guest", "disk or mount point excluded from backups (backup=0; CT mount points default "
+                                   "to excluded)"),
+    "backup-retention": ("WARN", "job", "backup job without retention on a storage that keeps everything: the "
+                                        "storage fills up"),
+    "backup-local": ("INFO", "job", "backup job writes to node-local storage: backups are lost with the node"),
+    "backup-compress": ("INFO", "job", "backup job without zstd: gzip/lzo are slower, none is larger"),
+    "backup-mode": ("INFO", "job", "backup job in stop mode: every guest is shut down for the backup"),
+    "firewall": ("WARN", "cluster", "guest NICs with firewall=1 while the datacenter firewall is off: their rules "
+                                    "do nothing"),
+    "tfa-root": ("WARN", "cluster", "root@pam without a second factor: a leaked password is full cluster access"),
+    "tfa": ("INFO", "cluster", "enabled pam/pve users without a second factor"),
+    "token-privsep": ("INFO", "cluster", "API token with privsep=0: it has every right of its user"),
+    "migration-net": ("INFO", "cluster", "no dedicated migration network: live migration traffic shares the "
+                                         "cluster network with corosync"),
+    "two-node": ("WARN", "cluster", "two-node cluster without QDevice: one node down costs quorum, guests on the "
+                                    "other node cannot start (needs /etc/pve/corosync.conf)"),
+    "fetch": ("WARN/INFO", "any", "config or endpoint unreadable: rules that need it were not evaluated"),
+}
+DRIVE_RE = re.compile(r"^(ide|sata|scsi|virtio)\d+$")
+NET_RE = re.compile(r"^net\d+$")
+MP_RE = re.compile(r"^mp\d+$")
+STORAGE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\-_.]*$")
+EMULATED_SCSI = {"lsi", "lsi53c810", "megasas", "pvscsi"}
+EMULATED_NICS = {"e1000", "e1000e", "e1000-82540em", "e1000-82544gc", "e1000-82545em", "rtl8139", "vmxnet3",
+                 "i82551", "i82557b", "i82559er", "ne2k_pci", "ne2k_isa", "pcnet"}
+OLD_CPUS = {"kvm64", "qemu64", "kvm32", "qemu32", "486", "pentium", "pentium2", "pentium3", "coreduo", "core2duo",
+            "athlon", "phenom", "Conroe", "Penryn", "Nehalem", "Nehalem-IBRS", "Opteron_G1", "Opteron_G2"}
+THICK_TYPES = {"lvm", "iscsi", "iscsidirect"}   # every other images storage allocates on write
+SHARED_TYPES = {"nfs", "cifs", "cephfs", "glusterfs", "rbd", "iscsi", "iscsidirect", "zfs", "pbs"}
+FILE_TYPES = {"dir", "nfs", "cifs", "cephfs", "glusterfs", "btrfs"}
+TFA_REALMS = {"pam", "pve"}
+
+
+@dataclass
+class Finding:
+    severity: str
+    vmid: int | None
+    name: str
+    rule: str
+    detail: str
+
+
+@dataclass
+class Guest:
+    vmid: int
+    type: str
+    node: str
+    name: str = ""
+    template: bool = False
+    conf: dict = field(default_factory=dict)
+    error: str | None = None
+
+    @property
+    def path(self):
+        return f"/nodes/{self.node}/{self.type}/{self.vmid}"
+
+
+@dataclass
+class Ctx:
+    nodes: list = field(default_factory=list)
+    guests: list = field(default_factory=list)          # selected guests
+    storage_cfg: dict = field(default_factory=dict)
+    storage_res: dict = field(default_factory=dict)     # (node, storage) -> resources entry
+    ha: set = field(default_factory=set)                # vmids under HA
+    replicated: set = field(default_factory=set)        # vmids with a replication job
+    data: dict = field(default_factory=dict)            # endpoint -> response
+    errors: dict = field(default_factory=dict)          # endpoint -> message
+    corosync: str | None = None                         # corosync.conf text, None = unreadable
+
+
+# ---------------------------------------------------------------- parsing
+
+def prop(value, default_key):
+    """'local:100/vm.qcow2,cache=none' -> {default_key: 'local:100/vm.qcow2', 'cache': 'none'}."""
+    if isinstance(value, dict):
+        return {str(k): str(v) for k, v in value.items()}
+    out = {}
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        k, eq, v = part.partition("=")
+        if eq and re.fullmatch(r"[\w-]+", k):
+            out[k] = v
+        else:
+            out.setdefault(default_key, part)
+    return out
+
+
+def parse_conf(text):
+    """Current section of a guest .conf with [PENDING] applied: the config of the next start."""
+    sections, cur = {"": {}}, ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"\[([^\]]+)\]", line)
+        if m:
+            cur = m.group(1)
+            sections.setdefault(cur, {})
+            continue
+        k, sep, v = line.partition(":")
+        if sep:
+            sections[cur][k.strip()] = v.strip()
+    conf = dict(sections[""])
+    for k, v in sections.get("PENDING", {}).items():
+        if k == "delete":
+            for d in v.split(","):
+                conf.pop(d.strip().lstrip("!"), None)
+        else:
+            conf[k] = v
+    return conf
+
+
+def storage_of(vol):
+    """'local-lvm:vm-100-disk-0' -> 'local-lvm'; paths, 'none', 'cdrom' -> None."""
+    if not vol or vol in ("none", "cdrom") or vol.startswith("/"):
+        return None
+    st, sep, name = vol.partition(":")
+    return st if sep and name and STORAGE_ID_RE.match(st) else None
+
+
+def volumes(g):
+    """[(key, volid, opts)] of real disks: VM drives without CD-ROMs, CT rootfs and volume mount points."""
+    out = []
+    for k in sorted(g.conf):
+        if g.type == "qemu" and (DRIVE_RE.match(k) or k in ("efidisk0", "tpmstate0")):
+            o = prop(g.conf[k], "file")
+            if o.get("media") != "cdrom":
+                out.append((k, o.get("file", ""), o))
+        elif g.type == "lxc" and (k == "rootfs" or MP_RE.match(k)):
+            o = prop(g.conf[k], "volume")
+            if storage_of(o.get("volume", "")):  # bind mounts and devices are not volumes
+                out.append((k, o["volume"], o))
+    return out
+
+
+def retention_set(value):
+    """True if a prune-backups/maxfiles value limits the number of backups."""
+    p = prop(value, "keep-all")
+    if _int(p.get("keep-all")):
+        return False
+    return any(k.startswith("keep-") and (_int(v) or 0) > 0 for k, v in p.items())
+
+
+def keys_list(keys):
+    return ", ".join(keys[:6]) + (", ..." if len(keys) > 6 else "")
+
+
+# ---------------------------------------------------------------- collect
+
+def read_conf_file(root, g):
+    sub = "qemu-server" if g.type == "qemu" else "lxc"
+    with open(os.path.join(root, "nodes", g.node, sub, f"{g.vmid}.conf"), encoding="utf-8", errors="replace") as f:
+        g.conf = parse_conf(f.read())
+
+
+def read_conf_api(backend, g):
+    # GET config applies pending changes: the config of the next start
+    g.conf = {k: str(v) for k, v in (backend.get(g.path + "/config") or {}).items()}
+
+
+CLUSTER_ENDPOINTS = {
+    "/cluster/ha/resources": ("ha-local", "ha-replica"),
+    "/cluster/replication": ("ha-local", "ha-replica"),
+    "/cluster/backup": ("backup-retention", "backup-local", "backup-compress", "backup-mode"),
+    "/cluster/firewall/options": ("firewall",),
+    "/cluster/options": ("migration-net",),
+    "/access/tfa": ("tfa-root", "tfa"),
+    "/access/users": ("tfa", "token-privsep"),
+}
+
+
+def collect(backend, args):
+    ctx = Ctx()
+    every = []
+    for r in backend.get("/cluster/resources") or []:
+        t = r.get("type")
+        if t == "node" and r.get("node"):
+            ctx.nodes.append(r["node"])
+        elif t in ("qemu", "lxc") and _int(r.get("vmid")) is not None:
+            every.append(Guest(_int(r["vmid"]), t, r.get("node") or "", r.get("name") or "",
+                               bool(_int(r.get("template")))))
+        elif t == "storage" and r.get("node") and r.get("storage"):
+            ctx.storage_res[(r["node"], r["storage"])] = r
+    ctx.guests = sorted((g for g in every if guest_filtered(args, g.vmid, g.node, g.type, g.name)
+                         and (args.templates or not g.template)), key=lambda g: g.vmid)
+    try:
+        ctx.storage_cfg = {c["storage"]: c for c in backend.get("/storage") or [] if c.get("storage")}
+    except PveError as e:
+        raise PveError(f"cannot read storage config: {e}") from e
+
+    files_ok = os.path.isdir(os.path.join(args.pve_dir, "nodes"))
+    mode = args.config_source
+    if mode == "auto":
+        mode = "files" if backend.local and files_ok else "api"
+    if mode == "files" and not files_ok:
+        raise PveError(f"--config-source files: {args.pve_dir}/nodes not found")
+
+    def load(g):
+        try:
+            if mode == "files":
+                read_conf_file(args.pve_dir, g)
+            else:
+                read_conf_api(backend, g)
+        except (PveError, OSError, ValueError) as e:
+            g.error = str(e)
+
+    wanted = [ep for ep, rules in CLUSTER_ENDPOINTS.items() if set(rules) - set(args.skip)]
+
+    def get(ep):
+        try:
+            ctx.data[ep] = backend.get(ep, full=1) if ep == "/access/users" else backend.get(ep)
+        except PveError as e:
+            ctx.errors[ep] = str(e)
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        list(ex.map(load, ctx.guests))
+        list(ex.map(get, wanted))
+
+    for r in ctx.data.get("/cluster/ha/resources") or []:
+        vmid = _int(str(r.get("sid") or "").partition(":")[2])
+        if vmid is not None:
+            ctx.ha.add(vmid)
+    for j in ctx.data.get("/cluster/replication") or []:
+        if not _int(j.get("disable")) and _int(j.get("guest")) is not None:
+            ctx.replicated.add(_int(j["guest"]))
+    if "two-node" not in args.skip:
+        try:
+            with open(os.path.join(args.pve_dir, "corosync.conf"), encoding="utf-8", errors="replace") as f:
+                ctx.corosync = f.read()
+        except OSError:
+            ctx.corosync = None
+    return ctx
+
+
+def is_shared(ctx, st):
+    cfg = ctx.storage_cfg.get(st) or {}
+    if _int(cfg.get("shared")) or cfg.get("type") in SHARED_TYPES:
+        return True
+    return any(_int(r.get("shared")) for (_, s), r in ctx.storage_res.items() if s == st)
+
+
+# ---------------------------------------------------------------- rules
+
+def check_vm(ctx, g):
+    out = []
+    conf = g.conf
+
+    def add(rule, detail):
+        out.append(Finding(RULES[rule][0], g.vmid, g.name, rule, detail))
+
+    disks = [(k, vol, o) for k, vol, o in volumes(g) if DRIVE_RE.match(k)]
+    scsihw = conf.get("scsihw") or "lsi"
+    scsi = [k for k, _, _ in disks if k.startswith("scsi")]
+    if scsi and scsihw in EMULATED_SCSI:
+        add("scsihw", f"{keys_list(scsi)} on {scsihw}: qm set {g.vmid} --scsihw virtio-scsi-single")
+    slow = [k for k, _, _ in disks if k.startswith(("ide", "sata"))]
+    if slow:
+        add("bus", f"{keys_list(slow)} on IDE/SATA: detach, re-attach as scsiN on virtio-scsi-single, fix boot order")
+    if scsihw == "virtio-scsi-single" or any(k.startswith("virtio") for k, _, _ in disks):
+        no_io = [k for k, _, o in disks if (k.startswith("virtio") or (k.startswith("scsi")
+                 and scsihw == "virtio-scsi-single")) and o.get("iothread") != "1"]
+        if no_io:
+            add("iothread", f"{keys_list(no_io)} without iothread=1: add it to the drive option, "
+                            f"effective at the next start")
+    if scsihw == "virtio-scsi-pci":
+        pci = [k for k, _, o in disks if k.startswith("scsi") and o.get("iothread") == "1"]
+        if pci:
+            add("iothread-pci", f"{keys_list(pci)} iothread=1 on virtio-scsi-pci: "
+                                f"qm set {g.vmid} --scsihw virtio-scsi-single")
+    thin = []
+    for k, vol, o in disks:
+        st = storage_of(vol)
+        cfg = ctx.storage_cfg.get(st) or {}
+        if st and cfg and cfg.get("type") not in THICK_TYPES and o.get("discard") != "on":
+            thin.append(f"{k} ({st})")
+    if thin:
+        add("discard", f"{keys_list(thin)} without discard=on: add it to the drive option, then run fstrim "
+                       f"(Linux) or Optimize-Volume -ReTrim (Windows) in the guest")
+    if prop(conf.get("agent", "0"), "enabled").get("enabled") != "1":
+        add("agent", f"qm set {g.vmid} --agent enabled=1, install qemu-guest-agent in the guest")
+    nics = []
+    for k in sorted(conf, key=lambda k: (len(k), k)):
+        if NET_RE.match(k):
+            model = next((m for m in prop(conf[k], "model") if m in EMULATED_NICS), None)
+            if model:
+                nics.append(f"{k} {model}")
+    if nics:
+        add("nic", f"{keys_list(nics)}: virtio (Windows: install netkvm first), keep the MAC")
+    cpu = prop(conf.get("cpu", ""), "cputype").get("cputype") or "kvm64"
+    if cpu in OLD_CPUS:
+        add("cpu", f"CPU type {cpu}" + (" (default when unset)" if not conf.get("cpu") else "")
+            + f": qm set {g.vmid} --cpu x86-64-v2-AES")
+    if (_int(conf.get("sockets")) or 1) > 1 and conf.get("numa") != "1":
+        add("numa", f"{conf.get('sockets')} sockets: qm set {g.vmid} --numa 1")
+    if conf.get("ostype") in (None, "", "other"):
+        add("ostype", f"ostype {conf.get('ostype') or 'unset'}: qm set {g.vmid} --ostype l26|win11|...")
+    if len(ctx.nodes) > 1:
+        isos = []
+        for k in sorted(conf):
+            if DRIVE_RE.match(k):
+                o = prop(conf[k], "file")
+                st = storage_of(o.get("file", ""))
+                if o.get("media") == "cdrom" and st and not is_shared(ctx, st):
+                    isos.append(f"{k} {o['file']}")
+        if isos:
+            add("iso", f"{keys_list(isos)}: qm set {g.vmid} --{isos[0].split()[0]} none,media=cdrom")
+    return out
+
+
+def check_ct(ctx, g):
+    out = []
+    if g.conf.get("unprivileged") != "1":
+        out.append(Finding(RULES["privileged"][0], g.vmid, g.name, "privileged",
+                           "unprivileged unset: back up, restore as unprivileged "
+                           "(pct restore ... --unprivileged 1), check file ownership"))
+    return out
+
+
+def check_guest(ctx, g):
+    out = check_vm(ctx, g) if g.type == "qemu" else check_ct(ctx, g)
+
+    def add(rule, detail):
+        out.append(Finding(RULES[rule][0], g.vmid, g.name, rule, detail))
+
+    local = sorted({storage_of(vol) for _, vol, _ in volumes(g)
+                    if storage_of(vol) and not is_shared(ctx, storage_of(vol))})
+    if g.vmid in ctx.ha and local:
+        if g.vmid in ctx.replicated:
+            add("ha-replica", f"disks on {', '.join(local)}, replicated: up to one replication interval of writes "
+                              f"lost on failover")
+        else:
+            add("ha-local", f"disks on {', '.join(local)}: move to shared storage or add a replication job "
+                            f"(ZFS only)")
+    excluded = []
+    for k, _, o in volumes(g):
+        default = "0" if (g.type == "lxc" and MP_RE.match(k)) else "1"
+        if o.get("backup", default) == "0":
+            excluded.append(k)
+    if excluded:
+        add("no-backup", f"{keys_list(excluded)} not in backups" + (": add backup=1 to the mount point"
+                                                                    if g.type == "lxc" else ""))
+    return out
+
+
+def check_jobs(ctx, args):
+    out = []
+    for j in ctx.data.get("/cluster/backup") or []:
+        if str(j.get("enabled", "1")) == "0" or j.get("type", "vzdump") != "vzdump":
+            continue
+        jid, st = str(j.get("id") or "?"), j.get("storage")
+        cfg = ctx.storage_cfg.get(st) or {}
+
+        def add(rule, detail, jid=jid):
+            out.append(Finding(RULES[rule][0], None, f"job {jid}", rule, detail))
+
+        if cfg.get("type") == "pbs":
+            continue  # retention, compression and location are the PBS datastore's business
+        job_ret = retention_set(j.get("prune-backups")) or (_int(j.get("maxfiles")) or 0) > 0
+        st_ret = retention_set(cfg.get("prune-backups")) or (_int(cfg.get("maxfiles")) or 0) > 0
+        if st and not job_ret and not st_ret:
+            add("backup-retention", f"storage {st} keeps all backups: set Retention on the job or the storage "
+                                    f"(e.g. keep-daily=7,keep-weekly=4)")
+        if st and cfg and not is_shared(ctx, st) and cfg.get("type") in FILE_TYPES:
+            add("backup-local", f"storage {st} ({cfg.get('type')}) is node-local: back up to PBS or a shared "
+                                f"storage, or sync off the node")
+        comp = str(j.get("compress") or "0")
+        if comp != "zstd":  # 1 = lzo
+            add("backup-compress", f"compress={comp}: set zstd")
+        if j.get("mode") == "stop":
+            add("backup-mode", "mode=stop: snapshot mode keeps guests running (with agent: fs-freeze)")
+    return out
+
+
+def check_cluster(ctx, args):
+    out = []
+
+    def add(rule, detail, name="cluster"):
+        out.append(Finding(RULES[rule][0], None, name, rule, detail))
+
+    fw = ctx.data.get("/cluster/firewall/options")
+    if isinstance(fw, dict) and not _int(fw.get("enable")):
+        nics = [f"{g.vmid}/{k}" for g in ctx.guests for k in sorted(g.conf)
+                if NET_RE.match(k) and prop(g.conf[k], "model").get("firewall") == "1"]
+        if nics:
+            add("firewall", f"{len(nics)} NIC(s) with firewall=1 ({keys_list(nics)}): enable the firewall in "
+                            f"Datacenter > Firewall > Options after checking its rules")
+    tfa = ctx.data.get("/access/tfa")
+    if isinstance(tfa, list):
+        has = {str(e.get("userid")) for e in tfa
+               if any(str(x.get("type")) != "recovery" and str(x.get("enable", "1")) != "0"
+                      for x in e.get("entries") or [])}
+        if "root@pam" not in has:
+            add("tfa-root", "root@pam has no TOTP/WebAuthn/Yubico factor: add one in Datacenter > Permissions > "
+                            "Two Factor, keep recovery keys")
+        users = ctx.data.get("/access/users")
+        if isinstance(users, list):
+            missing = sorted(str(u.get("userid")) for u in users
+                             if str(u.get("enable", "1")) != "0" and u.get("userid") != "root@pam"
+                             and str(u.get("userid")).rpartition("@")[2] in TFA_REALMS
+                             and str(u.get("userid")) not in has)
+            if missing:
+                add("tfa", f"{len(missing)} user(s) without a second factor: {keys_list(missing)}")
+    for u in ctx.data.get("/access/users") or []:
+        for t in u.get("tokens") or []:
+            if str(t.get("privsep", "1")) == "0":
+                add("token-privsep", f"token {u.get('userid')}!{t.get('tokenid')} has privsep=0: recreate with "
+                                     f"privilege separation and grant only the roles it needs")
+    opts = ctx.data.get("/cluster/options")
+    if isinstance(opts, dict) and len(ctx.nodes) > 1 and not prop(opts.get("migration"), "type").get("network"):
+        add("migration-net", "datacenter.cfg has no migration network: set Datacenter > Options > Migration "
+                             "Settings to a dedicated subnet")
+    if ctx.corosync is not None and len(ctx.nodes) == 2:
+        if not re.search(r"^\s*device\s*\{", ctx.corosync, re.M) and not re.search(r"^\s*two_node:\s*1", ctx.corosync,
+                                                                                    re.M):
+            add("two-node", "2 nodes, no QDevice: pvecm qdevice setup <IP of an external corosync-qnetd host>")
+    return out
+
+
+def run_checks(ctx, args):
+    out = []
+    for ep, err in sorted(ctx.errors.items()):
+        sev = "INFO" if ep.startswith("/access/") else "WARN"
+        out.append(Finding(sev, None, "cluster", "fetch",
+                           f"{ep}: {err}; not evaluated: {', '.join(CLUSTER_ENDPOINTS[ep])}"))
+    for g in ctx.guests:
+        if g.error:
+            out.append(Finding("WARN", g.vmid, g.name, "fetch", f"config unreadable: {g.error}"))
+        else:
+            out += check_guest(ctx, g)
+    out += check_jobs(ctx, args)
+    out += check_cluster(ctx, args)
+    return [f for f in out if f.rule not in args.skip]
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_check(backend, args):
+    ctx = collect(backend, args)
+    findings = run_checks(ctx, args)
+    if args.quiet:
+        findings = [f for f in findings if f.severity != "INFO"]
+    findings.sort(key=lambda f: (SEVERITY_RANK[f.severity], f.vmid is not None, f.vmid or 0, f.name, f.rule))
+    counts = severity_counts(findings)
+    if args.json:
+        print(json.dumps({"summary": {"guests": len(ctx.guests), **{k.lower(): v for k, v in counts.items()}},
+                          "findings": [asdict(f) for f in findings]}, indent=2))
+    else:
+        if findings:
+            print_findings(findings, [("SEV", lambda f: f.severity),
+                                      ("VMID", lambda f: "-" if f.vmid is None else str(f.vmid)),
+                                      ("NAME", lambda f: f.name), ("RULE", lambda f: f.rule),
+                                      ("DETAIL", lambda f: f.detail)])
+            print()
+        print(f"{len(ctx.guests)} guest(s): {counts['ERROR']} error, {counts['WARN']} warn, {counts['INFO']} info")
+    return exit_code(counts, args.fail_on)
+
+
+def cmd_rules(args):
+    if args.json:
+        print(json.dumps([{"rule": r, "severity": s, "scope": sc, "why": w} for r, (s, sc, w) in RULES.items()],
+                         indent=2))
+        return 0
+    print_table(["RULE", "SEV", "SCOPE", "WHY"], [[r, s, sc, w] for r, (s, sc, w) in RULES.items()])
+    return 0
+
+
+def build_parser():
+    common, filt = common_parser(), filter_parser()
+    p = argparse.ArgumentParser(prog="pvelint", description=__doc__.splitlines()[0])
+    p.add_argument("--version", action="version", version=f"pvelint {VERSION}")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+    sub.required = True
+
+    sp = sub.add_parser("check", parents=[common, filt], help="check guests, backup jobs and cluster settings",
+                        description="Rules: " + ", ".join(RULES) + ". Details: pvelint rules.")
+    sp.add_argument("guests", nargs="?", default=None, type=parse_idspec, metavar="GUESTS",
+                    help="100 | 100,101 | 200-210 | all (default all)")
+    sp.add_argument("--templates", action="store_true", help="include templates")
+    sp.add_argument("--skip", action="append", default=[], choices=list(RULES), metavar="RULE",
+                    help="skip a rule (repeatable)")
+    sp.add_argument("--config-source", choices=["auto", "files", "api"], default="auto",
+                    help="guest configs from /etc/pve files (fast, local backend) or API (default auto)")
+    sp.add_argument("--pve-dir", default="/etc/pve", help=argparse.SUPPRESS)
+    sp.add_argument("--fail-on", choices=["warn", "error", "never"], default="warn",
+                    help="exit 1 threshold (default warn)")
+    sp.add_argument("-q", "--quiet", action="store_true", help="hide INFO findings")
+    sp.add_argument("--json", action="store_true", help="JSON output")
+
+    sp = sub.add_parser("rules", help="list every rule with severity and reason")
+    sp.add_argument("--json", action="store_true", help="JSON output")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args, _ = parser.parse_known_args(argv)
+    if args.cmd == "rules":
+        return cmd_rules(args)
+    return run_main(parser, {"check": cmd_check}, {"check"}, "pvelint", argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
