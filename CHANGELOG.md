@@ -2,14 +2,16 @@
 
 Releases are tagged `vYYYY.MM.N` and bundle the tools at the versions listed. Each tool keeps its own `VERSION` (`pvesnap --version`).
 
-## Unreleased
+## v2026.12.0 (2026-12-04)
 
 | Tool | Version | Change |
 |---|---|---|
 | `pvevm` | 0.1.1 | boot fix hint runs from any node, win11 TPM/UEFI only WARN for clients, agent-down console hint (#15) |
 | `winre/pvefix.cmd` | v9 | package filter from the current year in any locale, dism output in English (#24) |
-| `pvenode` | 0.2.0 | checks `packages` (version drift of 10 PVE packages), `repo` (enterprise repo without subscription, apt repo warnings), `replication` (failed jobs), `corosync` (single link) |
-| repo | - | README: install on every node, common flags, sample output (#25); ruff and shellcheck in CI |
+| `pvenode` | 0.2.0 | checks `packages` (version drift of 10 PVE packages), `repo` (enterprise repo without subscription, apt repo warnings), `replication` (failed jobs), `corosync` (single link) (#27) |
+| `pvesnap` 0.4.1, `pvedisk` 0.1.1, `pvebackup` 0.1.0, `pverestore` 0.3.0 | - | unchanged |
+| repo | - | README: install on every node, common flags, sample output (#25); ruff and shellcheck in CI (#26); tests for every pvenode, pvebackup and pvevm check, 140 -> 206 tests (#28) |
+| assets | - | the 6 tools, `pvefix.cmd`, `build-iso.sh`, `SHA256SUMS` |
 
 ## History before the first release
 
