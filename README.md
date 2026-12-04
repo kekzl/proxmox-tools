@@ -14,8 +14,14 @@ Cluster-wide CLI tools for Proxmox VE. Each tool is one file, Python stdlib only
 ## Install
 
 ```sh
-scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@pve1:/usr/local/sbin/
+for n in pve1 pve2 pve3; do scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@$n:/usr/local/sbin/; done
 ```
+
+| Where | Why |
+|---|---|
+| every node | `pvesnap repair`, `pverestore` and `pvevm --images` run on the guest's own node (config lock and local paths are node-local) |
+| one node or a remote host | audits (`list`, `check`) and `delete` read the whole cluster |
+| pinned version | copy the files of a [release](https://github.com/kekzl/proxmox-tools/releases) instead of `main` |
 
 | Backend | When | Config |
 |---|---|---|
@@ -31,7 +37,41 @@ scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@pve1:/usr/local/sbin
 | `pverestore` | root on a node, no API token |
 | `pvevm` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; journal: `Sys.Syslog`; guest agent: `VM.Monitor` (PVE 9: `VM.GuestAgent.Audit`); `--images`: root on a node |
 
-Common: `GUESTS` = `100`, `100,101`, `200-210`, `all`. `check` exits 1 on WARN/ERROR (`--fail-on warn|error|never`), `-q` hides INFO, `--json` for monitoring. Delete commands: `-n` dry run, `-y` no prompt, refused without `-y` on non-tty stdin, Ctrl-C finishes the running operation then stops. Exit codes: 0 ok, 1 findings/failures, 2 usage or fatal error.
+Common: `GUESTS` = `100`, `100,101`, `200-210`, `all`. `check` exits 1 on WARN/ERROR (`--fail-on warn|error|never`), `-q` hides INFO, `--json` for monitoring. Delete commands: `-n` dry run, `-y` no prompt, refused without `-y` on non-tty stdin, Ctrl-C finishes the running operation then stops. Exit codes: 0 ok, 1 findings/failures, 2 usage or fatal error. Every tool: `--version`, `--no-color` (or env `NO_COLOR`), `-j N` parallel API reads (default 8). `pvesnap` and `pvebackup` also filter by `--node`, `--name REGEX`, `--type qemu|lxc`; the other filters per tool are in `--help`.
+
+```console
+$ pvesnap list 100,101
+100 web01  (qemu, pve1, running)  5 snapshot(s), chain depth 3
+  a             2026-10-05 14:39    60d
+  └─ b          2026-10-25 14:39    40d
+     ├─ x       2026-11-14 14:39    20d
+     │  └─ y    2026-11-29 14:39     5d  branch tip
+     └─ c       2026-11-24 14:39    10d  RAM
+        └─ NOW
+
+101 ct01  (lxc, pve2, running)  5 snapshot(s), chain depth 5
+  manual              2026-10-15 14:39    50d
+  └─ auto-1           2026-11-30 14:39     4d
+     └─ auto-2        2026-12-01 14:39     3d
+        └─ auto-3     2026-12-02 14:39     2d
+           └─ auto-4  2026-12-03 14:39    24h
+              └─ NOW
+
+2 guest(s), 10 snapshot(s)
+
+$ pvesnap check
+SEV    VMID  NAME     CHECK      DETAIL
+ERROR  103   broken   parent     snapshot 'z' references missing parent 'gone': pvesnap repair 103
+ERROR  103   broken   snapstate  snapshot 'z' stuck in snapstate=delete: pvesnap repair 103
+ERROR  104   offline  fetch      pvesh get /nodes/pve3/qemu/104/snapshot: hostname lookup failed
+WARN   100   web01    age        snapshot 'a' is 60d old (> 30d)
+WARN   100   web01    age        snapshot 'b' is 40d old (> 30d)
+WARN   101   ct01     age        snapshot 'manual' is 50d old (> 30d)
+WARN   102   locked   lock       locked 'snapshot-delete' without running task: pvesnap repair 102 on node pve1
+INFO   100   web01    vmstate    snapshot 'c' includes RAM state
+
+5 guest(s), 11 snapshot(s): 3 error, 4 warn, 1 info
+```
 
 ## pvesnap
 
