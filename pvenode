@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Raphael Friedmann
-"""pvenode - audit Proxmox VE nodes: quorum, versions, pending reboot, updates, certificates, ZFS, thin pools, SMART.
+"""pvenode - audit Proxmox VE nodes: quorum, versions, reboot, updates, repos, certificates, storage, SMART, replication.
 
 Reads every online node via the cluster API. Runs on a PVE node via pvesh, or remotely via API token.
 Exit 1 on findings, for cron/monitoring.
@@ -24,7 +24,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # ==== shared:begin
 UPID_RE = re.compile(r"UPID:[^\s\"']+")
@@ -429,11 +429,16 @@ def run_main(parser, commands, readonly, prog, argv=None):
 
 # node endpoint -> checks that need it
 ENDPOINTS = {"version": ("version",), "status": ("kernel", "rootfs"), "time": ("time",),
-             "apt/versions": ("kernel",), "apt/update": ("updates",), "certificates/info": ("cert",),
-             "disks/list": ("smart",), "disks/zfs": ("zfs",), "disks/lvmthin": ("thin",)}
+             "apt/versions": ("kernel", "packages"), "apt/update": ("updates",), "certificates/info": ("cert",),
+             "disks/list": ("smart",), "disks/zfs": ("zfs",), "disks/lvmthin": ("thin",),
+             "apt/repositories": ("repo",), "subscription": ("repo",), "replication": ("replication",)}
 LIST_ENDPOINTS = ("version", "status", "apt/versions", "apt/update", "certificates/info")
-CHECKS = ("offline", "quorum", "fetch", "version", "kernel", "updates", "cert", "rootfs", "zfs", "thin", "smart",
-          "time", "ceph")
+CHECKS = ("offline", "quorum", "fetch", "version", "packages", "kernel", "updates", "repo", "cert", "rootfs", "zfs",
+          "thin", "smart", "time", "ceph", "replication", "corosync")
+# installed versions compared across nodes; pve-manager is the "version" check
+DRIFT_PKGS = ("proxmox-ve", "qemu-server", "pve-qemu-kvm", "pve-container", "lxc-pve", "libpve-storage-perl",
+              "pve-ha-manager", "pve-cluster", "corosync", "zfsutils-linux")
+LINK_RE = re.compile(r"ring\d+_addr")
 KERNEL_PKG_RE = re.compile(r"^(?:pve|proxmox)-kernel-(\d+\.\d+\.\d+-\d+-pve)(?:-signed)?$")
 SMART_OK = {"", "PASSED", "OK", "UNKNOWN", "N/A"}
 CEPH_SEV = {"HEALTH_WARN": "WARN", "HEALTH_ERR": "ERROR"}
@@ -492,6 +497,62 @@ def ceph_expected(storage_cfg):
     return any(c.get("type") in ("rbd", "cephfs") and not c.get("monhost") for c in storage_cfg or [])
 
 
+def corosync_findings(config_nodes, ha_resources):
+    """Link redundancy from /cluster/config/nodes (ringN_addr = corosync link N)."""
+    links = {str(c.get("name") or c.get("node")): sorted(k for k in c if LINK_RE.fullmatch(k))
+             for c in config_nodes or []}
+    if len(links) < 2:
+        return []
+    most = max(len(v) for v in links.values())
+    if most <= 1:
+        ha = len(ha_resources or [])
+        text = "every node has a single corosync link: one switch or NIC failure costs quorum"
+        if ha:
+            return [Finding("WARN", "", "corosync", f"{text}, {ha} HA resource(s): their nodes fence (reboot)")]
+        return [Finding("INFO", "", "corosync", text)]
+    return [Finding("WARN", name, "corosync", f"{len(v)} corosync link(s), other nodes have {most}")
+            for name, v in sorted(links.items()) if len(v) < most]
+
+
+def repo_findings(repos, subscription):
+    """(severity, detail) from /nodes/X/apt/repositories and /nodes/X/subscription (None = unreadable)."""
+    out = []
+    std = {str(r.get("handle")): _int(r.get("status")) for r in repos.get("standard-repos") or []}
+    enterprise = sorted(h for h, s in std.items() if s == 1 and (h == "enterprise" or h.endswith("-enterprise")))
+    status = str((subscription or {}).get("status") or "").lower()
+    if enterprise and subscription is not None and status != "active":
+        out.append(("WARN", f"{', '.join(enterprise)} enabled, subscription {status or 'unknown'}: "
+                            f"apt update fails with 401, no updates"))
+    if std and not any(std.get(h) == 1 for h in ("enterprise", "no-subscription", "test")):
+        out.append(("INFO", "no standard Proxmox VE repository enabled: updates only from a mirror, if any"))
+    for e in repos.get("errors") or []:
+        out.append(("WARN", f"{e.get('path')}: {e.get('error')}"))
+    for i in repos.get("infos") or []:
+        if i.get("kind") == "warning":
+            out.append(("WARN", f"{i.get('path')}:{_int(i.get('index'))}: {i.get('message')}"))
+    return out
+
+
+def installed_version(entry):
+    """apt/versions entry: OldVersion is the installed one where both are given."""
+    if str(entry.get("CurrentState") or "Installed") != "Installed":
+        return None
+    return entry.get("OldVersion") or entry.get("Version")
+
+
+def package_drift(nodes):
+    """One WARN per DRIFT_PKGS package whose installed version differs between the given nodes."""
+    seen = {}
+    for n in nodes:
+        for e in n.get("apt/versions", []):
+            v = installed_version(e)
+            if e.get("Package") in DRIFT_PKGS and v:
+                seen.setdefault(e["Package"], {}).setdefault(str(v), []).append(n.name)
+    return [Finding("WARN", "", "packages", f"{pkg} differs: " + "; ".join(
+                f"{v} ({', '.join(ns)})" for v, ns in sorted(vs.items(), key=lambda kv: kernel_key(kv[0]))))
+            for pkg, vs in sorted(seen.items()) if len(vs) > 1]
+
+
 def collect(backend, args, endpoints):
     """Returns (nodes by name, cluster-level findings)."""
     findings = []
@@ -547,6 +608,12 @@ def collect(backend, args, endpoints):
                     findings.append(Finding(sev, "", "ceph", f"{health['status']}: " + "; ".join(msgs[:5])))
             except (PveError, AttributeError) as e:
                 findings.append(Finding("WARN", "", "fetch", f"/cluster/ceph/status: {e}"))
+
+    if "corosync" not in getattr(args, "skip", ["corosync"]) and any(e.get("type") == "cluster" for e in status):
+        try:
+            findings += corosync_findings(backend.get("/cluster/config/nodes"), backend.get("/cluster/ha/resources"))
+        except PveError as e:
+            findings.append(Finding("WARN", "", "fetch", f"corosync config: {e}"))
     return nodes, findings
 
 
@@ -604,6 +671,19 @@ def run_checks(nodes, args, now):
             if health not in SMART_OK:
                 what = " ".join(str(x) for x in (d.get("devpath"), d.get("model")) if x)
                 add("ERROR", "smart", f"{what} SMART health {health}")
+        for j in n.get("replication", []):
+            fails = _int(j.get("fail_count")) or 0
+            if _int(j.get("disable")) or not (fails or j.get("error")):
+                continue
+            last = _int(j.get("last_sync"))
+            err = " ".join(str(j.get("error") or "").split())[:200]
+            add("ERROR", "replication", f"job {j.get('id')} {j.get('guest')} -> {j.get('target')}: {fails} failure(s), "
+                f"last sync {fmt_time(last) if last else 'never'}" + (f": {err}" if err else ""))
+        repos = n.get("apt/repositories")
+        if isinstance(repos, dict):
+            sub = None if "subscription" in n.errors else n.get("subscription", {})
+            for sev, text in repo_findings(repos, sub):
+                add(sev, "repo", text)
 
     online = sorted((n for n in nodes.values() if n.online), key=lambda n: n.name)
     versions = {}
@@ -614,6 +694,7 @@ def run_checks(nodes, args, now):
     if len(versions) > 1:
         out.append(Finding("WARN", "", "version", "pve-manager differs: " + "; ".join(
             f"{v} ({', '.join(ns)})" for v, ns in sorted(versions.items(), key=lambda kv: kernel_key(kv[0])))))
+    out += package_drift(online)
     offsets = [(n.name, n.offset) for n in online if n.offset is not None]
     if len(offsets) > 1 and args.max_skew:
         lo = min(o for _, o in offsets)

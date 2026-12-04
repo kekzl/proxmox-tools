@@ -10,6 +10,9 @@ from helpers import StateCase, load_tool
 N = load_tool("pvenode")
 NOW = int(time.time())
 DAY, GiB = 86400, 1024 ** 3
+# no repo, subscription or replication finding
+CLEAN_REPO = {"apt/repositories": {"standard-repos": [{"handle": "no-subscription", "status": 1}]},
+              "subscription": {"status": "notfound"}, "replication": []}
 
 
 def certs(days_left):
@@ -45,6 +48,7 @@ def fixture():
                 "disks/zfs": [{"name": "rpool", "health": "ONLINE", "alloc": 90 * GiB, "size": 100 * GiB}],
                 "disks/lvmthin": [{"vg": "pve", "lv": "data", "used": 50 * GiB, "lv_size": 100 * GiB,
                                    "metadata_used": 97, "metadata_size": 100}],
+                **CLEAN_REPO,
             },
             "pve2": {
                 "version": {"version": "8.1.3", "release": "8.1"},
@@ -57,6 +61,7 @@ def fixture():
                 "disks/list": [],
                 "disks/zfs": [{"name": "tank", "health": "DEGRADED", "alloc": 1, "size": 100}],
                 "disks/lvmthin": [],
+                **CLEAN_REPO,
             },
         },
     }

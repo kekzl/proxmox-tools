@@ -7,7 +7,7 @@ Cluster-wide CLI tools for Proxmox VE. Each tool is one file, Python stdlib only
 | [`pvesnap`](#pvesnap) | snapshot trees, snapshot audit, delete chains/branches/by age, repair stuck or looping snapshot state |
 | [`pvedisk`](#pvedisk) | find and delete orphaned, stale and unused guest volumes on all storages |
 | [`pvebackup`](#pvebackup) | backup audit: job coverage, age, PBS verification, failed jobs, storage usage |
-| [`pvenode`](#pvenode) | node audit: quorum, version drift, pending reboot, updates, certificates, ZFS, thin pools, SMART, clock skew, Ceph |
+| [`pvenode`](#pvenode) | node audit: quorum, version and package drift, pending reboot, updates, apt repositories, certificates, ZFS, thin pools, SMART, clock skew, Ceph, replication, corosync links |
 | [`pverestore`](#pverestore) | restore a VM from a filer snapshot or image directory into a new VM, flat, with a dry run |
 | [`pvevm`](#pvevm) | VM audit for failed boots and unplanned restarts: boot order, firmware, CPU/machine, disks, storage reachability, HA, failed starts, OOM kills, NFS timeouts |
 
@@ -33,7 +33,7 @@ for n in pve1 pve2 pve3; do scp pvesnap pvedisk pvebackup pvenode pverestore pve
 | `pvesnap` | `VM.Audit`; delete: `VM.Snapshot`; repair: root on the guest's node, no API token |
 | `pvedisk` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; delete: `Datastore.Allocate`, `VM.Config.Disk` |
 | `pvebackup` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit` |
-| `pvenode` | `Sys.Audit`, `Datastore.Audit` (Ceph detection); an unreadable endpoint is a `fetch` WARN |
+| `pvenode` | `Sys.Audit`, `Datastore.Audit` (Ceph detection), `VM.Audit` (replication jobs, HA resources); an unreadable endpoint is a `fetch` WARN |
 | `pverestore` | root on a node, no API token |
 | `pvevm` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; journal: `Sys.Syslog`; guest agent: `VM.Monitor` (PVE 9: `VM.GuestAgent.Audit`); `--images`: root on a node |
 
@@ -224,8 +224,12 @@ Templates are skipped unless `--templates`.
 | `offline` node offline | WARN | on |
 | `fetch` node endpoint unreadable | WARN | on |
 | `version` pve-manager differs between online nodes | WARN | on |
+| `packages` installed version of `proxmox-ve`, `qemu-server`, `pve-qemu-kvm`, `pve-container`, `lxc-pve`, `libpve-storage-perl`, `pve-ha-manager`, `pve-cluster`, `corosync` or `zfsutils-linux` differs between online nodes | WARN | on |
 | `kernel` newer kernel installed than running: reboot pending | WARN | on |
 | `updates` pending apt updates (from the daily apt cache) | INFO | on |
+| `repo` enterprise repository (PVE or Ceph) enabled without an active subscription: `apt update` gets 401 | WARN | on |
+| `repo` apt repository parse error, or a warning from the repository check (e.g. old suite) | WARN | on |
+| `repo` no standard PVE repository enabled (mirror or none) | INFO | on |
 | `cert` certificate expired | ERROR | on |
 | `cert` certificate expires soon | WARN | `--cert-warn 30d` |
 | `rootfs`, `zfs`, `thin` root fs, ZFS pool, lvm-thin data and metadata usage | WARN / ERROR >= 95% | `--max-usage 85` |
@@ -233,6 +237,9 @@ Templates are skipped unless `--templates`.
 | `smart` disk SMART health not `PASSED`/`OK` | ERROR | on |
 | `time` clock skew between nodes | WARN | `--max-skew 5` seconds |
 | `ceph` `HEALTH_WARN` / `HEALTH_ERR` | WARN / ERROR | on, only with an rbd/cephfs storage without `monhost` |
+| `replication` storage replication job with failures or an error, with the last sync time and error text; disabled jobs skipped | ERROR | on |
+| `corosync` every node has a single corosync link | WARN with HA resources (fencing), else INFO | on, clusters only |
+| `corosync` node with fewer links than the others | WARN | on |
 
 ## pverestore
 
