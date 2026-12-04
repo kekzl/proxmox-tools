@@ -21,7 +21,7 @@ for n in pve1 pve2 pve3; do scp pvesnap pvedisk pvebackup pvenode pverestore pve
 |---|---|
 | every node | `pvesnap repair`, `pverestore` and `pvevm --images` run on the guest's own node (config lock and local paths are node-local) |
 | one node or a remote host | audits (`list`, `check`) and `delete` read the whole cluster |
-| pinned version | files of a [release](https://github.com/kekzl/proxmox-tools/releases) instead of `main`: `curl -fLO .../releases/download/v2026.12.0/{pvesnap,SHA256SUMS}`, then `sha256sum -c --ignore-missing SHA256SUMS` |
+| pinned version | files of a [release](https://github.com/kekzl/proxmox-tools/releases) instead of `main`: `curl -fLO "https://github.com/kekzl/proxmox-tools/releases/download/v2026.12.0/{pvesnap,SHA256SUMS}"`, then `sha256sum -c --ignore-missing SHA256SUMS` |
 
 | Backend | When | Config |
 |---|---|---|
