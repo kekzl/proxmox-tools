@@ -12,7 +12,7 @@ rem WinRE has no findstr, find or more: cmd builtins, diskpart, bcdedit, reg and
 
 rem Drive letters: automount is off before the driver loads, so the existing CD letters never move.
 rem Volumes without a letter get P..V, the Windows volume gets W.
-echo pvefix v8, running from %~f0
+echo pvefix v9, running from %~f0
 setlocal EnableExtensions EnableDelayedExpansion
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=diag"
@@ -190,14 +190,21 @@ if exist "%WIN%\Windows\Minidump\*.dmp" (dir /o-d "%WIN%\Windows\Minidump\*.dmp"
 if exist "%WIN%\Windows\MEMORY.DMP" (dir "%WIN%\Windows\MEMORY.DMP") else echo no MEMORY.DMP
 echo === vioscsi in Windows
 if exist "%WIN%\Windows\System32\drivers\vioscsi.sys" (dir "%WIN%\Windows\System32\drivers\vioscsi.sys") else echo vioscsi.sys MISSING
-call :grep "dism /image:%WIN%\ /get-drivers /format:table" "vio" "Published Name"
+call :grep "dism /English /image:%WIN%\ /get-drivers /format:table" "vio" "Published Name" "vio"
 echo === vioscsi in driver store
 dir /b "%WIN%\Windows\System32\DriverStore\FileRepository\vioscsi*"
 echo === vioscsi service and devices bound to it
 call :hiveload
 if not errorlevel 1 call :hivereport
-echo === packages: pending or installed in 2026
-call :grep "dism /image:%WIN%\ /get-packages /format:table" "Pending" "/2026"
+call :year
+if defined Y (
+  set /a PY=Y-1
+  echo === packages: pending or installed in !PY! or !Y!
+  call :grep "dism /English /image:%WIN%\ /get-packages /format:table" "Pending" "!Y!" "!PY!"
+) else (
+  echo === packages: all, no year in date "%DATE%"
+  call :grep "dism /English /image:%WIN%\ /get-packages /format:table" "Package" "Package" "Package"
+)
 echo === boot log, last 25 lines
 if exist "%WIN%\Windows\ntbtlog.txt" (call :tail "%WIN%\Windows\ntbtlog.txt" 25) else echo no ntbtlog.txt
 exit /b 0
@@ -217,11 +224,20 @@ if "%~1"=="" exit /b 1
 for /f "delims=0123456789" %%Z in ("%~1") do exit /b 1
 exit /b 0
 
-rem lines of command %1 that contain %2 or %3 (case-insensitive)
+rem current year from %DATE% in any locale: its 4-digit token 2000..2999, else Y undefined
+:year
+set "Y="
+for /f "tokens=1-4 delims=./- " %%a in ("%DATE%") do for %%T in (%%a %%b %%c %%d) do (
+  call :isnum %%T
+  if not errorlevel 1 if %%T geq 2000 if %%T leq 2999 set "Y=%%T"
+)
+exit /b 0
+
+rem lines of command %1 that contain %2, %3 or %4 (case-insensitive, all three non-empty)
 :grep
 for /f "delims=" %%L in ('%~1') do (
   set "LINE=%%L"
-  if not "!LINE:%~2=!"=="!LINE!" (echo %%L) else if not "!LINE:%~3=!"=="!LINE!" echo %%L
+  if not "!LINE:%~2=!"=="!LINE!" (echo %%L) else if not "!LINE:%~3=!"=="!LINE!" (echo %%L) else if not "!LINE:%~4=!"=="!LINE!" echo %%L
 )
 exit /b 0
 

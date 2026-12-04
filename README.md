@@ -307,7 +307,7 @@ Audits QEMU VMs for causes of failed boots and unplanned restarts. Config checks
 
 ## winre/pvefix.cmd
 
-WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: WinRE has no virtio driver and sees no disk. Turns automount off, loads `vioscsi` from the attached virtio-win ISO, brings disks online, gives letterless volumes P..V and the Windows volume W:, so CD letters never move. Uses only cmd builtins, diskpart, bcdedit, reg and dism (WinRE has no findstr, find or more).
+WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: WinRE has no virtio driver and sees no disk. Turns automount off, loads `vioscsi` from the attached virtio-win ISO, brings disks online, gives letterless volumes P..V and the Windows volume W:, so CD letters never move. Uses only cmd builtins, diskpart, bcdedit, reg and dism (WinRE has no findstr, find or more); dism output is forced to English, so filters work in a localized WinRE.
 
 | Step | Command |
 |---|---|
@@ -318,7 +318,7 @@ WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: Win
 
 | Argument | Action |
 |---|---|
-| `diag` (default) | read only: boot entry, crash dumps, vioscsi in Windows, packages pending or installed since November, last 25 boot log lines; report also in `<windows volume>\pvefix-report.txt` |
+| `diag` (default) | read only: boot entry, crash dumps, vioscsi in Windows, packages pending or installed this or last year (year from `%DATE%`, any locale; all packages if none found), last 25 boot log lines; report also in `<windows volume>\pvefix-report.txt` |
 | `debug` | `recoveryenabled no`, `bootstatuspolicy ignoreallfailures`, `bootlog yes`, CrashControl `AutoReboot 0`, clears the `{badmemory}` list (0xc0000017: WinRE ramdisk fails): the next boot shows the real error |
 | BCD store | the disk's own (`\EFI\Microsoft\Boot\BCD` on its EFI partition), so the script also works from the Windows install ISO (Repair, Shift+F10) |
 | `undo` | reverts `debug` |
