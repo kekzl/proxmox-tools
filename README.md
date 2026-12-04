@@ -7,15 +7,21 @@ Cluster-wide CLI tools for Proxmox VE. Each tool is one file, Python stdlib only
 | [`pvesnap`](#pvesnap) | snapshot trees, snapshot audit, delete chains/branches/by age, repair stuck or looping snapshot state |
 | [`pvedisk`](#pvedisk) | find and delete orphaned, stale and unused guest volumes on all storages |
 | [`pvebackup`](#pvebackup) | backup audit: job coverage, age, PBS verification, failed jobs, storage usage |
-| [`pvenode`](#pvenode) | node audit: quorum, version drift, pending reboot, updates, certificates, ZFS, thin pools, SMART, clock skew, Ceph |
+| [`pvenode`](#pvenode) | node audit: quorum, version and package drift, pending reboot, updates, apt repositories, certificates, ZFS, thin pools, SMART, clock skew, Ceph, replication, corosync links |
 | [`pverestore`](#pverestore) | restore a VM from a filer snapshot or image directory into a new VM, flat, with a dry run |
 | [`pvevm`](#pvevm) | VM audit for failed boots and unplanned restarts: boot order, firmware, CPU/machine, disks, storage reachability, HA, failed starts, OOM kills, NFS timeouts |
 
 ## Install
 
 ```sh
-scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@pve1:/usr/local/sbin/
+for n in pve1 pve2 pve3; do scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@$n:/usr/local/sbin/; done
 ```
+
+| Where | Why |
+|---|---|
+| every node | `pvesnap repair`, `pverestore` and `pvevm --images` run on the guest's own node (config lock and local paths are node-local) |
+| one node or a remote host | audits (`list`, `check`) and `delete` read the whole cluster |
+| pinned version | copy the files of a [release](https://github.com/kekzl/proxmox-tools/releases) instead of `main` |
 
 | Backend | When | Config |
 |---|---|---|
@@ -27,11 +33,45 @@ scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@pve1:/usr/local/sbin
 | `pvesnap` | `VM.Audit`; delete: `VM.Snapshot`; repair: root on the guest's node, no API token |
 | `pvedisk` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; delete: `Datastore.Allocate`, `VM.Config.Disk` |
 | `pvebackup` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit` |
-| `pvenode` | `Sys.Audit`, `Datastore.Audit` (Ceph detection); an unreadable endpoint is a `fetch` WARN |
+| `pvenode` | `Sys.Audit`, `Datastore.Audit` (Ceph detection), `VM.Audit` (replication jobs, HA resources); an unreadable endpoint is a `fetch` WARN |
 | `pverestore` | root on a node, no API token |
 | `pvevm` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; journal: `Sys.Syslog`; guest agent: `VM.Monitor` (PVE 9: `VM.GuestAgent.Audit`); `--images`: root on a node |
 
-Common: `GUESTS` = `100`, `100,101`, `200-210`, `all`. `check` exits 1 on WARN/ERROR (`--fail-on warn|error|never`), `-q` hides INFO, `--json` for monitoring. Delete commands: `-n` dry run, `-y` no prompt, refused without `-y` on non-tty stdin, Ctrl-C finishes the running operation then stops. Exit codes: 0 ok, 1 findings/failures, 2 usage or fatal error.
+Common: `GUESTS` = `100`, `100,101`, `200-210`, `all`. `check` exits 1 on WARN/ERROR (`--fail-on warn|error|never`), `-q` hides INFO, `--json` for monitoring. Delete commands: `-n` dry run, `-y` no prompt, refused without `-y` on non-tty stdin, Ctrl-C finishes the running operation then stops. Exit codes: 0 ok, 1 findings/failures, 2 usage or fatal error. Every tool: `--version`, `--no-color` (or env `NO_COLOR`), `-j N` parallel API reads (default 8). `pvesnap` and `pvebackup` also filter by `--node`, `--name REGEX`, `--type qemu|lxc`; the other filters per tool are in `--help`.
+
+```console
+$ pvesnap list 100,101
+100 web01  (qemu, pve1, running)  5 snapshot(s), chain depth 3
+  a             2026-10-05 14:39    60d
+  └─ b          2026-10-25 14:39    40d
+     ├─ x       2026-11-14 14:39    20d
+     │  └─ y    2026-11-29 14:39     5d  branch tip
+     └─ c       2026-11-24 14:39    10d  RAM
+        └─ NOW
+
+101 ct01  (lxc, pve2, running)  5 snapshot(s), chain depth 5
+  manual              2026-10-15 14:39    50d
+  └─ auto-1           2026-11-30 14:39     4d
+     └─ auto-2        2026-12-01 14:39     3d
+        └─ auto-3     2026-12-02 14:39     2d
+           └─ auto-4  2026-12-03 14:39    24h
+              └─ NOW
+
+2 guest(s), 10 snapshot(s)
+
+$ pvesnap check
+SEV    VMID  NAME     CHECK      DETAIL
+ERROR  103   broken   parent     snapshot 'z' references missing parent 'gone': pvesnap repair 103
+ERROR  103   broken   snapstate  snapshot 'z' stuck in snapstate=delete: pvesnap repair 103
+ERROR  104   offline  fetch      pvesh get /nodes/pve3/qemu/104/snapshot: hostname lookup failed
+WARN   100   web01    age        snapshot 'a' is 60d old (> 30d)
+WARN   100   web01    age        snapshot 'b' is 40d old (> 30d)
+WARN   101   ct01     age        snapshot 'manual' is 50d old (> 30d)
+WARN   102   locked   lock       locked 'snapshot-delete' without running task: pvesnap repair 102 on node pve1
+INFO   100   web01    vmstate    snapshot 'c' includes RAM state
+
+5 guest(s), 11 snapshot(s): 3 error, 4 warn, 1 info
+```
 
 ## pvesnap
 
@@ -184,8 +224,12 @@ Templates are skipped unless `--templates`.
 | `offline` node offline | WARN | on |
 | `fetch` node endpoint unreadable | WARN | on |
 | `version` pve-manager differs between online nodes | WARN | on |
+| `packages` installed version of `proxmox-ve`, `qemu-server`, `pve-qemu-kvm`, `pve-container`, `lxc-pve`, `libpve-storage-perl`, `pve-ha-manager`, `pve-cluster`, `corosync` or `zfsutils-linux` differs between online nodes | WARN | on |
 | `kernel` newer kernel installed than running: reboot pending | WARN | on |
 | `updates` pending apt updates (from the daily apt cache) | INFO | on |
+| `repo` enterprise repository (PVE or Ceph) enabled without an active subscription: `apt update` gets 401 | WARN | on |
+| `repo` apt repository parse error, or a warning from the repository check (e.g. old suite) | WARN | on |
+| `repo` no standard PVE repository enabled (mirror or none) | INFO | on |
 | `cert` certificate expired | ERROR | on |
 | `cert` certificate expires soon | WARN | `--cert-warn 30d` |
 | `rootfs`, `zfs`, `thin` root fs, ZFS pool, lvm-thin data and metadata usage | WARN / ERROR >= 95% | `--max-usage 85` |
@@ -193,6 +237,9 @@ Templates are skipped unless `--templates`.
 | `smart` disk SMART health not `PASSED`/`OK` | ERROR | on |
 | `time` clock skew between nodes | WARN | `--max-skew 5` seconds |
 | `ceph` `HEALTH_WARN` / `HEALTH_ERR` | WARN / ERROR | on, only with an rbd/cephfs storage without `monhost` |
+| `replication` storage replication job with failures or an error, with the last sync time and error text; disabled jobs skipped | ERROR | on |
+| `corosync` every node has a single corosync link | WARN with HA resources (fencing), else INFO | on, clusters only |
+| `corosync` node with fewer links than the others | WARN | on |
 
 ## pverestore
 
@@ -307,7 +354,7 @@ Audits QEMU VMs for causes of failed boots and unplanned restarts. Config checks
 
 ## winre/pvefix.cmd
 
-WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: WinRE has no virtio driver and sees no disk. Turns automount off, loads `vioscsi` from the attached virtio-win ISO, brings disks online, gives letterless volumes P..V and the Windows volume W:, so CD letters never move. Uses only cmd builtins, diskpart, bcdedit, reg and dism (WinRE has no findstr, find or more).
+WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: WinRE has no virtio driver and sees no disk. Turns automount off, loads `vioscsi` from the attached virtio-win ISO, brings disks online, gives letterless volumes P..V and the Windows volume W:, so CD letters never move. Uses only cmd builtins, diskpart, bcdedit, reg and dism (WinRE has no findstr, find or more); dism output is forced to English, so filters work in a localized WinRE.
 
 | Step | Command |
 |---|---|
@@ -318,7 +365,7 @@ WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: Win
 
 | Argument | Action |
 |---|---|
-| `diag` (default) | read only: boot entry, crash dumps, vioscsi in Windows, packages pending or installed since November, last 25 boot log lines; report also in `<windows volume>\pvefix-report.txt` |
+| `diag` (default) | read only: boot entry, crash dumps, vioscsi in Windows, packages pending or installed this or last year (year from `%DATE%`, any locale; all packages if none found), last 25 boot log lines; report also in `<windows volume>\pvefix-report.txt` |
 | `debug` | `recoveryenabled no`, `bootstatuspolicy ignoreallfailures`, `bootlog yes`, CrashControl `AutoReboot 0`, clears the `{badmemory}` list (0xc0000017: WinRE ramdisk fails): the next boot shows the real error |
 | BCD store | the disk's own (`\EFI\Microsoft\Boot\BCD` on its EFI partition), so the script also works from the Windows install ISO (Repair, Shift+F10) |
 | `undo` | reverts `debug` |
@@ -331,6 +378,8 @@ WinRE helper for a Windows VM on virtio-scsi that lands in automatic repair: Win
 | `lib/shared.py` | backends, parsing, output; embedded in every tool between `# ==== shared:` markers |
 | `scripts/sync-shared.sh` | re-embed `lib/shared.py` after editing it (a test fails on drift) |
 | `scripts/test.sh` | tests in Docker, python 3.9 + 3.13, installs `qemu-utils` for the `pverestore` tests |
+| `scripts/lint.sh` | ruff (correctness rules, `ruff.toml`) and shellcheck in Docker, also run by CI |
+| `CHANGELOG.md`, `CONTRIBUTING.md` | releases with tool versions; issue first, relicensing agreement for code |
 | `tests/fake_pvesh`, `tests/fake_pvesm` | API fakes backed by a JSON state file; volume allocation creates real images |
 
 ## License

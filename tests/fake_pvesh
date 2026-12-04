@@ -93,7 +93,8 @@ def handle(st, method, path, params):
     simple = {"/cluster/resources": "resources", "/cluster/tasks": "tasks", "/cluster/status": "cluster_status",
               "/cluster/replication": "replication", "/cluster/backup": "backup_jobs",
               "/cluster/backup-info/not-backed-up": "not_backed_up", "/storage": "storage_cfg",
-              "/cluster/ceph/status": "ceph_status", "/cluster/ha/status/current": "ha_status"}
+              "/cluster/ceph/status": "ceph_status", "/cluster/ha/status/current": "ha_status",
+              "/cluster/config/nodes": "corosync_nodes", "/cluster/ha/resources": "ha_resources"}
     if method == "get" and path in st.get("errors", {}):
         return 2, st["errors"][path]
     if method == "get" and path in simple:

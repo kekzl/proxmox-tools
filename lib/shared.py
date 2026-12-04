@@ -46,7 +46,7 @@ def regex(text):
     try:
         return re.compile(text)
     except re.error as e:
-        raise argparse.ArgumentTypeError(f"invalid regex '{text}': {e}")
+        raise argparse.ArgumentTypeError(f"invalid regex '{text}': {e}") from None
 
 
 def positive_int(text):

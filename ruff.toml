@@ -1,0 +1,12 @@
+# Correctness rules only; style is left as written.
+target-version = "py39"
+line-length = 120
+
+[lint]
+select = ["E9", "F", "B", "PLE"]
+# B023: every add()/usage() closure is called within its own loop iteration
+ignore = ["B023"]
+
+[lint.per-file-ignores]
+# imports live in each tool, shared.py is spliced in after them
+"lib/shared.py" = ["F821"]
