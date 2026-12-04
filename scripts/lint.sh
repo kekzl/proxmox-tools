@@ -6,5 +6,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 docker run --rm -v "$PWD":/src:ro -w /src ghcr.io/astral-sh/ruff:0.17.6 check --no-cache \
-  pvesnap pvedisk pvebackup pvenode pverestore pvevm lib tests tests/fake_pvesh tests/fake_pvesm
+  pvesnap pvedisk pvebackup pvenode pverestore pvevm pvelint lib tests tests/fake_pvesh tests/fake_pvesm
 docker run --rm -v "$PWD":/mnt:ro koalaman/shellcheck:v0.11.0 scripts/*.sh winre/build-iso.sh

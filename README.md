@@ -10,11 +10,12 @@ Cluster-wide CLI tools for Proxmox VE. Each tool is one file, Python stdlib only
 | [`pvenode`](#pvenode) | node audit: quorum, version and package drift, pending reboot, updates, apt repositories, certificates, ZFS, thin pools, SMART, clock skew, Ceph, replication, corosync links |
 | [`pverestore`](#pverestore) | restore a VM from a filer snapshot or image directory into a new VM, flat, with a dry run |
 | [`pvevm`](#pvevm) | VM audit for failed boots and unplanned restarts: boot order, firmware, CPU/machine, disks, storage reachability, HA, failed starts, OOM kills, NFS timeouts |
+| [`pvelint`](#pvelint) | best practice check: virtio controllers and disk options, CPU type, guest agent, HA on local storage, privileged containers, backup retention and location, TFA, API tokens, firewall, two-node quorum |
 
 ## Install
 
 ```sh
-for n in pve1 pve2 pve3; do scp pvesnap pvedisk pvebackup pvenode pverestore pvevm root@$n:/usr/local/sbin/; done
+for n in pve1 pve2 pve3; do scp pvesnap pvedisk pvebackup pvenode pverestore pvevm pvelint root@$n:/usr/local/sbin/; done
 ```
 
 | Where | Why |
@@ -36,6 +37,7 @@ for n in pve1 pve2 pve3; do scp pvesnap pvedisk pvebackup pvenode pverestore pve
 | `pvenode` | `Sys.Audit`, `Datastore.Audit` (Ceph detection), `VM.Audit` (replication jobs, HA resources); an unreadable endpoint is a `fetch` WARN |
 | `pverestore` | root on a node, no API token |
 | `pvevm` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; journal: `Sys.Syslog`; guest agent: `VM.Monitor` (PVE 9: `VM.GuestAgent.Audit`); `--images`: root on a node |
+| `pvelint` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit`; TFA and token rules need read access to `/access`, else `fetch` INFO; `two-node` needs `/etc/pve/corosync.conf` (on a node) |
 
 Common: `GUESTS` = `100`, `100,101`, `200-210`, `all`. `check` exits 1 on WARN/ERROR (`--fail-on warn|error|never`), `-q` hides INFO, `--json` for monitoring. Delete commands: `-n` dry run, `-y` no prompt, refused without `-y` on non-tty stdin, Ctrl-C finishes the running operation then stops. Exit codes: 0 ok, 1 findings/failures, 2 usage or fatal error. Every tool: `--version`, `--no-color` (or env `NO_COLOR`), `-j N` parallel API reads (default 8). `pvesnap` and `pvebackup` also filter by `--node`, `--name REGEX`, `--type qemu|lxc`; the other filters per tool are in `--help`.
 
@@ -351,6 +353,52 @@ Audits QEMU VMs for causes of failed boots and unplanned restarts. Config checks
 | volume lists | shared storages listed once, local storages per node; unreadable list: `fetch` WARN, its volumes unchecked |
 | `--images` | pvesh backend only; `qemu-img info -U` (60 s timeout), `qemu-img check -U` on stopped VMs (600 s), never writes |
 | not detectable | guest-side causes (driver, filesystem, BSOD): `ostype`, `agent`, `log` and `image` point at them |
+
+## pvelint
+
+Checks guest hardware, HA placement, backup jobs, access and cluster settings against best practices. Every finding carries the fix (`qm set ...`, GUI path). Read only, complements `pvevm` (boot failures) and `pvenode` (node health).
+
+| Command | Purpose |
+|---|---|
+| `pvelint check [GUESTS]` | findings table; `--node`, `--name`, `--type`, `--templates`, `--skip RULE` (repeatable), `--config-source` |
+| `pvelint rules` | every rule with severity and reason, also `--json` |
+
+| Rule | Severity | Scope | Why |
+|---|---|---|---|
+| `scsihw` | WARN | VM | SCSI disks on an emulated controller (lsi, megasas, pvscsi): slow, no iothread, no multiqueue; use virtio-scsi-single |
+| `bus` | WARN | VM | disk on IDE or SATA: fully emulated controller (IDE: one request at a time), no iothread or multiqueue; use SCSI on virtio-scsi-single (Windows: install vioscsi first) |
+| `iothread` | INFO | VM | virtio disk without iothread=1: disk I/O shares the main QEMU thread with emulation |
+| `iothread-pci` | INFO | VM | iothread=1 on virtio-scsi-pci: one controller for all disks, the option has no effect; use virtio-scsi-single |
+| `discard` | INFO | VM | disk on thin storage without discard=on: space the guest frees is never returned |
+| `agent` | INFO | VM | guest agent off: backups without fs-freeze (crash-consistent), no clean shutdown via agent, no IPs in the GUI |
+| `nic` | INFO | VM | emulated NIC model (e1000, rtl8139, vmxnet3): more CPU per packet than virtio |
+| `cpu` | WARN | VM | CPU type kvm64/qemu64 or older: no AES-NI, SSE4.2, AVX; use x86-64-v2-AES (or v3) for mixed clusters, host for one CPU model |
+| `numa` | INFO | VM | more than one socket without numa: 1: guest memory placement ignores host NUMA nodes |
+| `ostype` | INFO | VM | ostype unset or 'other': no OS specific defaults (Windows: Hyper-V enlightenments) |
+| `iso` | WARN | VM | ISO attached from node-local storage: migration and HA recovery fail |
+| `privileged` | WARN | CT | privileged container: root inside is root on the host |
+| `ha-local` | WARN | guest | HA guest with a disk on node-local storage and no replication: HA cannot start it on another node |
+| `ha-replica` | INFO | guest | HA guest on node-local storage with replication: recovery starts from the last replica, newer writes are lost |
+| `no-backup` | INFO | guest | disk or mount point excluded from backups (backup=0; CT mount points default to excluded) |
+| `backup-retention` | WARN | job | backup job without retention on a storage that keeps everything: the storage fills up |
+| `backup-local` | INFO | job | backup job writes to node-local storage: backups are lost with the node |
+| `backup-compress` | INFO | job | backup job without zstd: gzip/lzo are slower, none is larger |
+| `backup-mode` | INFO | job | backup job in stop mode: every guest is shut down for the backup |
+| `firewall` | WARN | cluster | guest NICs with firewall=1 while the datacenter firewall is off: their rules do nothing |
+| `tfa-root` | WARN | cluster | root@pam without a second factor: a leaked password is full cluster access |
+| `tfa` | INFO | cluster | enabled pam/pve users without a second factor |
+| `token-privsep` | INFO | cluster | API token with privsep=0: it has every right of its user |
+| `migration-net` | INFO | cluster | no dedicated migration network: live migration traffic shares the cluster network with corosync |
+| `two-node` | WARN | cluster | two-node cluster without QDevice: one node down costs quorum, guests on the other node cannot start (needs /etc/pve/corosync.conf) |
+| `fetch` | WARN/INFO | any | config or endpoint unreadable: rules that need it were not evaluated |
+
+| Topic | Behaviour |
+|---|---|
+| config | next start (`[PENDING]` applied), from `/etc/pve` on a node, else API |
+| templates | skipped unless `--templates` |
+| PBS backup jobs | retention, compression and location left to the PBS datastore |
+| unreadable `/access/*` (token without `User.Modify`/`Sys.Audit`) | `fetch` INFO, TFA rules not evaluated |
+| `iso`, `migration-net` | clusters with more than one node only |
 
 ## winre/pvefix.cmd
 
